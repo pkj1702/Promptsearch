@@ -1,0 +1,21 @@
+nohup: ignoring input
+00:11:59.515 [I] Running on: brev-z65a5kwue                                                       (130288:train_simultaneous_admm_fullqkv.py:238)
+00:11:59.516 [I] ADMM args (full_qkv mode): ADMMArgs(rho=0.02, admm_start_loss=0.15, loss_ema_decay=0.99, qk_only=True, task_filter_a='pick up the black bowl.*place it on the plate', task_filter_b='pick up .* and place it in the basket') (130288:train_simultaneous_admm_fullqkv.py:239)
+INFO:2026-05-02 00:12:04,171:jax._src.xla_bridge:925: Unable to initialize backend 'rocm': module 'jaxlib.xla_extension' has no attribute 'GpuAllocatorConfig'
+00:12:04.171 [I] Unable to initialize backend 'rocm': module 'jaxlib.xla_extension' has no attribute 'GpuAllocatorConfig' (130288:xla_bridge.py:925)
+INFO:2026-05-02 00:12:04,173:jax._src.xla_bridge:925: Unable to initialize backend 'tpu': INTERNAL: Failed to open libtpu.so: libtpu.so: cannot open shared object file: No such file or directory
+00:12:04.173 [I] Unable to initialize backend 'tpu': INTERNAL: Failed to open libtpu.so: libtpu.so: cannot open shared object file: No such file or directory (130288:xla_bridge.py:925)
+Traceback (most recent call last):
+  File "/home/nvidia/aayushi/openpi/scripts/train_simultaneous_admm_fullqkv.py", line 415, in <module>
+    tyro.cli(_run)
+  File "/home/nvidia/aayushi/openpi/.venv/lib/python3.11/site-packages/tyro/_cli.py", line 229, in cli
+    return run_with_args_from_cli()
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nvidia/aayushi/openpi/scripts/train_simultaneous_admm_fullqkv.py", line 411, in _run
+    main(config, args.admm)
+  File "/home/nvidia/aayushi/openpi/scripts/train_simultaneous_admm_fullqkv.py", line 257, in main
+    mngr_a, resuming_a = _checkpoints.initialize_checkpoint_dir(
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nvidia/aayushi/openpi/src/openpi/training/checkpoints.py", line 33, in initialize_checkpoint_dir
+    raise FileExistsError(
+FileExistsError: Checkpoint directory /data/aayushi/checkpoints/pi05_libero_simul_admm_fullqkv/fullqkv_admm_v1_A already exists. Use --overwrite or --resume to indicate how to handle it.

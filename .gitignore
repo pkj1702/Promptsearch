@@ -1,0 +1,11 @@
+/assets
+/ruff_cache
+/.venv
+/assets
+/checkpoints
+/data
+/.claude
+/data
+/third_party
+/wandb
+/examples
