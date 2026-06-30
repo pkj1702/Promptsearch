@@ -37,9 +37,17 @@ on LIBERO-40, by tuning TACO / weighted-TACO hyperparameters. Training iters fix
 4. Read `SCORE`/`OBJECTIVE_MET` + the TSV row. Improved → keep; worse/crashed → `git revert`/skip.
 5. Stop when `OBJECTIVE_MET=YES` or after 20 iterations.
 
+## Parameter-subset knob (both methods)
+The penalty can act on different parameter subsets — SAME group names for both methods:
+- plain TACO: `EXTRA_FLAGS="--taco.penalty-group GROUP"`
+- weighted:   `EXTRA_FLAGS="--wtaco.subset GROUP"`
+- `GROUP ∈ {qkv(default), all, vision, language, action_expert, action_proj, action_full, llm_full, attn, mlp, norm}`
+- (Separate axis: `--trainable-group GROUP` restricts WHAT is trained, vs what's penalized.)
+
 ## Suggested search order
-coarse `rho × lr` on **moving-consensus TACO** (cp=10, dp=20 fixed) → `warmup_steps`
-(helps holdout≥94) → method axis (weighted/EWC, `--wtaco.subset`, `--taco.anchor-path`) →
+coarse `rho × lr` on **moving-consensus TACO** (cp=10, dp=20 fixed, subset=qkv) →
+`warmup_steps` (helps holdout≥94) → **parameter subset** (`--taco.penalty-group`: attn, mlp,
+action_full, language, …) → method axis (weighted/EWC `--wtaco.subset`, `--taco.anchor-path`) →
 fine-tune best. Use `TRIALS=5` as a cheap gate, `TRIALS=20` to confirm promising configs.
 
 ## Launch in tmux (run AFTER GPUs 6,7 are free)
