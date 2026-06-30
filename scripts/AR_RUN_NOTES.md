@@ -21,6 +21,7 @@ on LIBERO-40, by tuning TACO / weighted-TACO hyperparameters. Training iters fix
 - Plain TACO always uses **moving-target consensus: `consensus_period=10`, `dual_period=20`**
   (baked into `ar_trial.sh` as `METHOD_FIXED`). Do NOT sweep these or add them to `EXTRA_FLAGS`
   (tyro errors on duplicate flags).
+- Training is **always full** (`--trainable-group=None`, never set). Only the penalty subset varies.
 
 ## How the loop runs one iteration (permission-friendly)
 1. Write `scripts/ar_trial.env`, e.g.:
@@ -42,7 +43,8 @@ The penalty can act on different parameter subsets — SAME group names for both
 - plain TACO: `EXTRA_FLAGS="--taco.penalty-group GROUP"`
 - weighted:   `EXTRA_FLAGS="--wtaco.subset GROUP"`
 - `GROUP ∈ {qkv(default), all, vision, language, action_expert, action_proj, action_full, llm_full, attn, mlp, norm}`
-- (Separate axis: `--trainable-group GROUP` restricts WHAT is trained, vs what's penalized.)
+- Training is **always full** — leave `--trainable-group=None` (do NOT set it). Only the
+  PENALTY subset varies, never what is trained.
 
 ## Suggested search order
 coarse `rho × lr` on **moving-consensus TACO** (cp=10, dp=20 fixed, subset=qkv) →
