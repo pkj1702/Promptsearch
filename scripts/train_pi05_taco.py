@@ -16,7 +16,7 @@ Three modes, selected via `--mode`:
   bc_finetune   – plain full finetune continued from `--pretrained-path` on the
                   holdout set (or `--finetune-task-ids` override). The clean
                   baseline TACO is measured against.
-  taco_finetune – BC + one-sided QKV consensus penalty toward θ_pre, from
+  taco_finetune – BC + one-sided consensus penalty toward θ_pre, from
                   `--pretrained-path`, on the same task set as bc_finetune.
 
 LIBERO-40 suite ranges (task_index blocks of 10):
@@ -109,8 +109,23 @@ class TacoArgs:
     rho: float = 0.02
     # qk_only drops the fused K+V projection, penalizing Q-family projections only.
     qk_only: bool = False
-    # Dual update u ← u + ρ(θ − θ_pre) is applied every `dual_period` steps.
-    dual_period: int = 1
+    # Parameter group the TACO penalty + consensus act on (INDEPENDENT of what is trained:
+    # training is still full unless --trainable-group is also set). None = QKV (default).
+    # Any group name from _group_filter, e.g. "vision", "language", "attn", "mlp", "all".
+    penalty_group: str | None = None
+    # Dual update u ← u + ρ(θ − z) is applied every `dual_period` steps.
+    dual_period: int = 20
+    # Consensus z-update cadence: z ← (QKV(θ_current) + θ_pre) / 2, a moving one-sided consensus
+    # between the live params and the frozen θ_pre anchor. 0 = update EVERY step; N ≥ 1 = update
+    # every N steps. The moving consensus is always active in taco mode (there is no frozen-z mode).
+    consensus_period: int = 10
+    # Adaptive ρ (Boyd residual balancing). 0 = off (fixed ρ). When > 0, this is the update
+    # factor τ: every dual update, if ‖r‖ > μ‖s‖ → ρ←τ·ρ; if ‖s‖ > μ‖r‖ → ρ←ρ/τ, where
+    # r=‖θ−z‖ (primal) and s=ρ·‖Δz‖ (dual). u is the unscaled multiplier, so it is NOT rescaled
+    # when ρ changes.
+    adaptive_rho: float = 0.0
+    # Imbalance threshold μ for adaptive ρ (how far residuals may diverge before ρ adjusts).
+    adaptive_mu: float = 10.0
     # Steps to keep the penalty inactive at the start (rho_scale=0) so the model can
     # first adapt to the new tasks before the drift penalty engages. 0 = active from step 0.
     warmup_steps: int = 0
@@ -157,6 +172,10 @@ class CliArgs:
     resume: bool = False
     wandb_enabled: bool = False
     checkpoint_base_dir: str | None = None
+
+    # Partial finetuning: train ONLY this parameter group (freeze the rest). None = full
+    # finetune. See _group_freeze_filter for the group -> path-filter table.
+    trainable_group: str | None = None
 
     taco: TacoArgs = dataclasses.field(default_factory=TacoArgs)
 
@@ -247,14 +266,14 @@ def init_train_state(
 
 # === TACO reference (frozen θ_pre QKV subset) ===============================
 
-def make_qkv_reference(state: training_utils.TrainState, taco_args: TacoArgs) -> Any:
-    """Build the frozen reference z = QKV(θ_pre) as a pure pytree of device arrays.
+def make_qkv_reference(state: training_utils.TrainState, taco_args: TacoArgs, subset_filter=None) -> Any:
+    """Build the frozen reference z = subset(θ_pre) as a pure pytree of device arrays.
 
-    Default: the QKV subset of the weights already loaded at init (θ_pre = the stage-1
-    checkpoint). If `taco_args.anchor_path` is set, the QKV leaves are instead taken
-    from that checkpoint (e.g. pi0.5 base), matched by path against the init structure.
+    Default subset = QKV einsum kernels; pass `subset_filter` to penalize a different group.
+    Default: weights loaded at init (θ_pre = the stage-1 checkpoint). If `taco_args.anchor_path`
+    is set, the leaves are taken from that checkpoint instead, matched by path.
     """
-    z = _admm.qkv_subset(state.params, taco_args.qk_only, full_qkv=True)
+    z = _admm.qkv_subset(state.params, taco_args.qk_only, full_qkv=True, subset_filter=subset_filter)
     if taco_args.anchor_path is None:
         # qkv_subset returns views that ALIAS state.params buffers. step_fn donates
         # `state`, so passing an aliasing `z` into the same Execute call triggers
@@ -277,15 +296,19 @@ def make_qkv_reference(state: training_utils.TrainState, taco_args: TacoArgs) ->
 def train_step(
     config: _config.TrainConfig,
     taco_args: TacoArgs,
+    subset_filter,
     rng: at.KeyArrayLike,
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
     u: Any,
     z: Any,
     rho_scale: jnp.ndarray,
+    rho: jnp.ndarray,
 ) -> tuple[training_utils.TrainState, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Forward + backward + Adam update. The QKV drift penalty u·(θ−z) + (ρ/2)‖θ−z‖²
-    is added to the loss, scaled by `rho_scale` (0 for pretrain/bc, 1 for active TACO).
+    """Forward + backward + Adam update. The drift penalty u·(θ−z) + (ρ/2)‖θ−z‖² over the
+    consensus subset (QKV by default, or `subset_filter`) is added to the loss, scaled by
+    `rho_scale` (0 for pretrain/bc, 1 for active TACO). `rho` is a traced scalar so adaptive ρ
+    can change it without retracing.
     Returns: (state, task_loss, total_loss, gnorm, linear_loss, quad_loss)"""
     model = nnx.merge(state.model_def, state.params)
     model.train()
@@ -294,7 +317,8 @@ def train_step(
     def loss_fn(m: _model.BaseModel, rng_: at.KeyArrayLike, obs_, act_):
         task_loss = jnp.mean(m.compute_loss(rng_, obs_, act_, train=True))
         params = nnx.state(m)
-        penalty = _admm.penalty(params, u, z, taco_args.rho, taco_args.qk_only, full_qkv=True)
+        penalty = _admm.penalty(params, u, z, rho, taco_args.qk_only, full_qkv=True,
+                                subset_filter=subset_filter)
         return task_loss + rho_scale * penalty, task_loss
 
     rng_step = jax.random.fold_in(rng, state.step)
@@ -313,21 +337,36 @@ def train_step(
     gnorm = optax.global_norm(grads)
     
     # Compute penalty components
-    linear_loss, quad_loss = compute_penalty_components(full_params, u, z, taco_args.rho, taco_args.qk_only)
+    linear_loss, quad_loss = compute_penalty_components(full_params, u, z, rho, taco_args.qk_only,
+                                                        subset_filter=subset_filter)
     return new_state, task_loss, total_loss, gnorm, linear_loss, quad_loss
 
 
-def dual_step(taco_args: TacoArgs, state: training_utils.TrainState, u: Any, z: Any):
-    """One-sided dual update u ← u + ρ(θ − z), plus diagnostics. z (θ_pre) stays frozen."""
-    new_u = _admm.dual_update(u, state.params, z, taco_args.rho, taco_args.qk_only, full_qkv=True)
-    drift = _admm.residual_norm(state.params, z, taco_args.qk_only, full_qkv=True)
+def dual_step(taco_args: TacoArgs, subset_filter, state: training_utils.TrainState, u: Any, z: Any, rho: jnp.ndarray):
+    """Dual update u ← u + ρ(θ − z), plus diagnostics. `rho` is a traced scalar (adaptive ρ)."""
+    new_u = _admm.dual_update(u, state.params, z, rho, taco_args.qk_only, full_qkv=True,
+                              subset_filter=subset_filter)
+    drift = _admm.residual_norm(state.params, z, taco_args.qk_only, full_qkv=True, subset_filter=subset_filter)
     return new_u, drift, _admm.dual_norm(new_u), _admm.dual_max(new_u)
 
 
-def compute_penalty_components(params: Any, u: Any, z: Any, rho: float, qk_only: bool) -> tuple[jnp.ndarray, jnp.ndarray]:
+def consensus_step(taco_args: TacoArgs, subset_filter, state: training_utils.TrainState, theta_pre: Any) -> Any:
+    """Consensus z-update: z ← (subset(θ_current) + θ_pre) / 2 over the consensus subset (QKV by
+    default, or `subset_filter`). New arrays don't alias state.params (safe for the donating step_fn)."""
+    theta = _admm.qkv_subset(state.params, taco_args.qk_only, full_qkv=True, subset_filter=subset_filter)
+    return jax.tree.map(lambda t, p: 0.5 * (t + p), theta, theta_pre)
+
+
+def _pytree_l2_diff(a: Any, b: Any) -> jnp.ndarray:
+    """‖a − b‖₂ over matching pytrees (for the adaptive-ρ dual residual s = ρ·‖Δz‖)."""
+    return jnp.sqrt(sum(jnp.sum((x - y) ** 2) for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True)))
+
+
+def compute_penalty_components(params: Any, u: Any, z: Any, rho: float, qk_only: bool,
+                               subset_filter=None) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Compute linear and quadratic penalty components separately.
     Linear: u·(θ−z), Quadratic: (ρ/2)‖θ−z‖²"""
-    theta_subset = _admm.qkv_subset(params, qk_only, full_qkv=True)
+    theta_subset = _admm.qkv_subset(params, qk_only, full_qkv=True, subset_filter=subset_filter)
     residual = jax.tree.map(lambda t, z_: t - z_, theta_subset, z)
     # Linear: u·residual
     linear = sum(jnp.sum(u_ * r) for u_, r in zip(jax.tree.leaves(u), jax.tree.leaves(residual)))
@@ -448,6 +487,38 @@ def plot_training_metrics(metrics_path: pathlib.Path, output_dir: pathlib.Path):
 
 # === config assembly ========================================================
 
+def _group_filter(group: str):
+    """Positive nnx filter selecting the params of `group` in the pi0.5 tree
+    (PaliGemma.img = SigLIP vision encoder; PaliGemma.llm = dual-expert Gemma where *_1 = action
+    expert; action_* / time_mlp = the flow-matching action head). 'all' = every Param."""
+    R = nnx_utils.PathRegex
+    llm = R(r".*llm.*")
+    action_expert = R(r".*llm.*_1.*")
+    action_proj = R(r".*(action_in_proj|action_out_proj|time_mlp|state_proj|action_time_mlp).*")
+    table = {
+        "all": nnx.Param,                                     # every trainable param (~3.35B)
+        "vision": R(r".*img.*"),                              # SigLIP vision encoder (~415M)
+        "language": nnx.All(llm, nnx.Not(action_expert)),     # VLM/Gemma-2B prefix expert (~2.51B)
+        "action_expert": action_expert,                       # Gemma-300M action expert (~428M)
+        "action_proj": action_proj,                           # flow-matching projections (~2M)
+        "action_full": nnx.Any(action_expert, action_proj),   # action expert + projections
+        "llm_full": llm,                                      # both experts (~2.94B)
+        "attn": R(r".*llm.*attn.*"),                          # all attention einsums (q/k/v/o)
+        "mlp": R(r".*llm.*mlp.*"),                            # Gemma MLP (not time_mlp)
+        "qkv": R(r".*(qkv_einsum|q_einsum|kv_einsum).*"),     # same QKV subset TACO penalizes
+        "norm": R(r".*norm.*"),                              # LayerNorm / adaRMS params (BitFit-ish)
+    }
+    if group not in table:
+        raise SystemExit(f"--trainable-group '{group}' invalid; choose from {sorted(table)}")
+    return table[group]
+
+
+def _group_freeze_filter(group: str):
+    """freeze_filter that leaves ONLY `group` trainable. trainable = All(Param, Not(freeze)),
+    so freeze = Not(group). For 'all', Not(Param) freezes nothing → full finetune."""
+    return nnx.Not(_group_filter(group))
+
+
 def build_config(args: CliArgs, task_strings: tuple[str, ...]) -> _config.TrainConfig:
     """Clone the base config: set the task subset (task_names_keep) and, for the finetune
     phases, point the weight_loader at the stage-1 checkpoint so init params = θ_pre."""
@@ -467,6 +538,8 @@ def build_config(args: CliArgs, task_strings: tuple[str, ...]) -> _config.TrainC
         updates["weight_loader"] = _weight_loaders.CheckpointWeightLoader(args.pretrained_path)
     if args.lr is not None:
         updates["lr_schedule"] = dataclasses.replace(base.lr_schedule, peak_lr=args.lr, decay_lr=args.lr)
+    if args.trainable_group:
+        updates["freeze_filter"] = _group_freeze_filter(args.trainable_group)
     for field_name in ("num_train_steps", "batch_size", "seed", "fsdp_devices",
                        "save_interval", "log_interval", "checkpoint_base_dir"):
         v = getattr(args, field_name)
@@ -476,6 +549,40 @@ def build_config(args: CliArgs, task_strings: tuple[str, ...]) -> _config.TrainC
 
 
 # === main ===================================================================
+
+def _write_hparams(args: CliArgs, config: _config.TrainConfig, task_ids) -> None:
+    """Dump the full hyperparameter set to <checkpoint_dir>/hparams.json (self-documenting
+    checkpoint; written once at training start, independent of wandb)."""
+    import time
+    sched = config.lr_schedule
+    hp = {
+        "exp_name": config.exp_name,
+        "mode": args.mode,
+        "script": pathlib.Path(__file__).name,
+        "cli_args": dataclasses.asdict(args),
+        "resolved": {
+            "config_name": args.config_name,
+            "num_train_steps": config.num_train_steps,
+            "batch_size": config.batch_size,
+            "lr_peak": getattr(sched, "peak_lr", None),
+            "lr_decay": getattr(sched, "decay_lr", None),
+            "lr_warmup_steps": getattr(sched, "warmup_steps", None),
+            "lr_decay_steps": getattr(sched, "decay_steps", None),
+            "fsdp_devices": config.fsdp_devices,
+            "seed": config.seed,
+            "ema_decay": config.ema_decay,
+            "repo_id": config.data.repo_id,
+            "weight_loader": type(config.weight_loader).__name__,
+            "checkpoint_dir": str(config.checkpoint_dir),
+            "num_tasks_trained": len(task_ids),
+            "task_ids_trained": list(task_ids),
+        },
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    p = pathlib.Path(config.checkpoint_dir) / "hparams.json"
+    p.write_text(json.dumps(hp, indent=2, default=str))
+    logging.info(f"Wrote hyperparameters -> {p}")
+
 
 def main(args: CliArgs):
     init_logging()
@@ -519,6 +626,7 @@ def main(args: CliArgs):
     mngr, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir, keep_period=config.keep_period, overwrite=config.overwrite, resume=config.resume
     )
+    _write_hparams(args, config, task_ids)
 
     if config.wandb_enabled:
         wandb.init(
@@ -543,36 +651,65 @@ def main(args: CliArgs):
     if resuming:
         state = _checkpoints.restore_state(mngr, state, data_loader)
 
-    # Frozen reference + dual variable. For non-TACO modes these are inert (rho_scale=0).
-    z = make_qkv_reference(state, args.taco)
-    z = jax.device_put(z, replicated_sharding)
-    u = jax.tree.map(jnp.zeros_like, z)
-    u = jax.device_put(u, replicated_sharding)
+    # Consensus/penalty subset: default = QKV (subset_filter=None). Set --taco.penalty-group G to
+    # penalize a different group. This is INDEPENDENT of --trainable-group (what is trained):
+    # with neither, training is full and the penalty hits group G.
+    consensus_filter = _group_filter(args.taco.penalty_group) if (is_taco and args.taco.penalty_group) else None
+
+    # Frozen anchor θ_pre + consensus target z (starts at θ_pre) + dual variable u.
+    # For non-TACO modes these are inert (rho_scale=0). In taco mode z is updated to the midpoint
+    # (subset(θ_current) + θ_pre)/2 every `consensus_period` steps (0 → every step; see below).
+    # FSDP-shard the consensus arrays the SAME way as the params subset (fsdp_sharding is a
+    # deterministic function of leaf shape, so θ and z stay co-sharded → no resharding in θ−z).
+    # With fsdp_devices=1 this degrades to full replication (identical to the old behavior).
+    theta_pre_raw = make_qkv_reference(state, args.taco, subset_filter=consensus_filter)
+    consensus_sharding = sharding.fsdp_sharding(theta_pre_raw, mesh, log=False)
+    theta_pre = jax.device_put(theta_pre_raw, consensus_sharding)
+    z = jax.device_put(jax.tree.map(jnp.copy, theta_pre_raw), consensus_sharding)
+    u = jax.device_put(jax.tree.map(jnp.zeros_like, theta_pre_raw), consensus_sharding)
+    # Effective consensus cadence: 0 means "every step" (period 1); N ≥ 1 means every N steps.
+    consensus_every = args.taco.consensus_period if args.taco.consensus_period > 0 else 1
+    # Adaptive ρ (Boyd residual balancing): ρ becomes a runtime scalar passed as a TRACED arg so
+    # updates don't retrace. The moving consensus is always active, so Δz is well-defined.
+    rho_val = float(args.taco.rho)
+    # z snapshot at the last dual update (for the adaptive-ρ dual residual s = ρ·‖Δz‖).
+    # Only needed when adaptive ρ is on; otherwise skip the full-size copy of the penalty subset.
+    use_adaptive_rho = is_taco and args.taco.adaptive_rho > 0
+    z_at_last_dual = jax.tree.map(jnp.copy, z) if use_adaptive_rho else None
     if is_taco:
         logging.info(
             f"[taco] penalizing {sum(int(np.prod(jnp.asarray(v).shape)) for v in jax.tree.leaves(z)) / 1e6:.1f}M "
-            f"QKV params (qk_only={args.taco.qk_only}); ρ={args.taco.rho}, dual_period={args.taco.dual_period}"
+            f"params (penalty_subset={args.taco.penalty_group or 'qkv'}, trained={args.trainable_group or 'all'}, "
+            f"qk_only={args.taco.qk_only}); ρ={args.taco.rho}, "
+            f"dual_period={args.taco.dual_period}, consensus_period={args.taco.consensus_period}, "
+            f"adaptive_rho={'off' if args.taco.adaptive_rho <= 0 else f'τ={args.taco.adaptive_rho},μ={args.taco.adaptive_mu}'}"
         )
 
     step_fn = jax.jit(
-        functools.partial(train_step, config, args.taco),
+        functools.partial(train_step, config, args.taco, consensus_filter),
         in_shardings=(
             replicated_sharding,  # rng
             state_sharding,       # state
             data_sharding,        # batch
-            replicated_sharding,  # u
-            replicated_sharding,  # z
+            consensus_sharding,   # u
+            consensus_sharding,   # z
             replicated_sharding,  # rho_scale
+            replicated_sharding,  # rho
         ),
         out_shardings=(state_sharding, replicated_sharding, replicated_sharding, replicated_sharding,
                        replicated_sharding, replicated_sharding),
         donate_argnums=(1,),
     )
     dual_fn = jax.jit(
-        functools.partial(dual_step, args.taco),
-        in_shardings=(state_sharding, replicated_sharding, replicated_sharding),
-        out_shardings=(replicated_sharding, replicated_sharding, replicated_sharding, replicated_sharding),
+        functools.partial(dual_step, args.taco, consensus_filter),
+        in_shardings=(state_sharding, consensus_sharding, consensus_sharding, replicated_sharding),
+        out_shardings=(consensus_sharding, replicated_sharding, replicated_sharding, replicated_sharding),
         donate_argnums=(1,),
+    )
+    consensus_fn = jax.jit(
+        functools.partial(consensus_step, args.taco, consensus_filter),
+        in_shardings=(state_sharding, consensus_sharding),
+        out_shardings=consensus_sharding,
     )
 
     start_step = int(state.step)
@@ -590,10 +727,26 @@ def main(args: CliArgs):
     for step in pbar:
         with sharding.set_mesh(mesh):
             rho_scale = jnp.float32(1.0 if (is_taco and step >= args.taco.warmup_steps) else 0.0)
+            rho = jnp.float32(rho_val)
             rng_step = jax.random.fold_in(train_rng, state.step)
-            state, task_loss, total_loss, gnorm, linear_loss, quad_loss = step_fn(rng_step, state, batch, u, z, rho_scale)
+            state, task_loss, total_loss, gnorm, linear_loss, quad_loss = step_fn(rng_step, state, batch, u, z, rho_scale, rho)
+            # consensus z-update: z ← (subset(θ_current) + θ_pre)/2 every `consensus_every` steps
+            # (consensus_period=0 → every step).
+            if is_taco and (step + 1) % consensus_every == 0:
+                z = consensus_fn(state, theta_pre)
+            # dual update: u ← u + ρ(θ − z) every dual_period steps (uses the current z).
             if is_taco and (step + 1) % args.taco.dual_period == 0:
-                u, drift, dual_norm, dual_max = dual_fn(state, u, z)
+                u, drift, dual_norm, dual_max = dual_fn(state, u, z, rho)
+                # adaptive ρ (Boyd residual balancing): r=‖θ−z‖ (=drift), s=ρ·‖Δz‖ over the dual window.
+                if args.taco.adaptive_rho > 0:
+                    r = float(drift)
+                    s = rho_val * float(_pytree_l2_diff(z, z_at_last_dual))
+                    tau, mu = args.taco.adaptive_rho, args.taco.adaptive_mu
+                    if r > mu * s:
+                        rho_val *= tau
+                    elif s > mu * r:
+                        rho_val /= tau
+                    z_at_last_dual = jax.tree.map(jnp.copy, z)
 
         info = jax.device_get({
             "task_loss": task_loss, "total_loss": total_loss, "grad_norm": gnorm,
@@ -603,6 +756,7 @@ def main(args: CliArgs):
         # Compute dual variable statistics
         u_stats = jax.device_get(compute_dual_stats(u))
         info.update(u_stats)
+        info["rho"] = float(rho_val)   # current ρ (changes when adaptive_rho > 0)
         infos.append(info)
         if step % config.log_interval == 0:
             reduced = {k: float(np.mean([d[k] for d in infos])) for k in infos[0]}

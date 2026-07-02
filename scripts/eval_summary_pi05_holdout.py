@@ -94,18 +94,29 @@ def main():
                     help=f"LeRobot dataset whose task_index<->language mapping is used. Default {DEFAULT_REPO_ID}.")
     args = ap.parse_args()
 
-    # Resolve the (pretrain, holdout) index sets either from seed or explicit override.
+    # The PRETRAIN bucket is ALWAYS the seed-derived 32-task pretrain set (the tasks the
+    # pretrain stage actually trained on) — it does NOT depend on --holdout-task-ids.
+    # --holdout-task-ids only redefines the HOLDOUT bucket (e.g. a single task that was
+    # finetuned). This matters when you finetune on ONE of the 8 held-out tasks: pretrain
+    # stays the 32 (forgetting reference), holdout = that one task, and the other 7 held-out
+    # tasks belong to NEITHER bucket (they were neither pretrained nor finetuned), so they
+    # are excluded from both — not silently folded into "pretrain".
+    seed_pretrain, seed_holdout = sample_pretrain_tasks(args.tasks_per_suite, args.split_seed)
+    pretrain_ids = sorted(seed_pretrain)
     if args.holdout_task_ids is not None:
         holdout_ids = sorted({int(t) for t in args.holdout_task_ids})
         bad = [t for t in holdout_ids if t not in TASK_TO_SUITE]
         if bad:
             raise SystemExit(f"--holdout-task-ids out of range (must be 0..39): {bad}")
-        pretrain_ids = sorted(set(range(40)) - set(holdout_ids))
-        split_note = f"explicit holdout override (n_holdout={len(holdout_ids)})"
+        split_note = (f"seed={args.split_seed} pretrain (n={len(pretrain_ids)}) + "
+                      f"explicit holdout override (n_holdout={len(holdout_ids)})")
     else:
-        pretrain_ids, holdout_ids = sample_pretrain_tasks(args.tasks_per_suite, args.split_seed)
+        holdout_ids = sorted(seed_holdout)
         split_note = f"seed={args.split_seed}, tasks_per_suite={args.tasks_per_suite}"
-    pretrain_set, holdout_set = set(pretrain_ids), set(holdout_ids)
+    # If an overridden holdout id happens to fall in the seed pretrain set, count it as
+    # holdout only (don't double-count).
+    holdout_set = set(holdout_ids)
+    pretrain_set = set(pretrain_ids) - holdout_set
 
     # language string -> dataset task_index (normalized). Same metadata source the
     # split module uses to turn task indices into the strings eval matches on.

@@ -59,9 +59,13 @@ class ADMMState:
     rho_scale: jnp.ndarray  # float scalar in {0., 1.} — JIT-safe activation gate
 
 
-def qkv_subset(params: nnx.State, qk_only: bool, full_qkv: bool = False) -> Any:
-    """Filter params down to the QKV subset and return as a pure pytree of arrays."""
-    return params.filter(consensus_filter(qk_only, full_qkv)).to_pure_dict()
+def qkv_subset(params: nnx.State, qk_only: bool, full_qkv: bool = False, subset_filter=None) -> Any:
+    """Filter params down to the consensus subset and return as a pure pytree of arrays.
+
+    Default subset = the QKV einsum kernels (via consensus_filter). Pass an explicit
+    `subset_filter` (any nnx filter) to penalize a different parameter group instead."""
+    filt = subset_filter if subset_filter is not None else consensus_filter(qk_only, full_qkv)
+    return params.filter(filt).to_pure_dict()
 
 
 def init_state(params: nnx.State, qk_only: bool, full_qkv: bool = False) -> ADMMState:
@@ -76,10 +80,10 @@ def init_state(params: nnx.State, qk_only: bool, full_qkv: bool = False) -> ADMM
 
 
 def penalty(
-    params: nnx.State, u: Any, z: Any, rho: float, qk_only: bool, full_qkv: bool = False
+    params: nnx.State, u: Any, z: Any, rho: float, qk_only: bool, full_qkv: bool = False, subset_filter=None
 ) -> jnp.ndarray:
-    """Augmented Lagrangian contribution: u · (θ − z) + (ρ/2) ‖θ − z‖² over the QKV subset."""
-    theta = qkv_subset(params, qk_only, full_qkv)
+    """Augmented Lagrangian contribution: u · (θ − z) + (ρ/2) ‖θ − z‖² over the consensus subset."""
+    theta = qkv_subset(params, qk_only, full_qkv, subset_filter)
     residuals = jax.tree.map(lambda t, z_leaf: t - z_leaf, theta, z)
     linear = sum(
         jnp.sum(u_leaf * r_leaf)
@@ -98,15 +102,16 @@ def consensus_update(
     return jax.tree.map(lambda x, y: 0.5 * (x + y), a, b)
 
 
-def dual_update(u: Any, params: nnx.State, z: Any, rho: float, qk_only: bool, full_qkv: bool = False) -> Any:
+def dual_update(u: Any, params: nnx.State, z: Any, rho: float, qk_only: bool, full_qkv: bool = False,
+                subset_filter=None) -> Any:
     """u ← u + ρ (θ − z)."""
-    theta = qkv_subset(params, qk_only, full_qkv)
+    theta = qkv_subset(params, qk_only, full_qkv, subset_filter)
     return jax.tree.map(lambda u_leaf, t_leaf, z_leaf: u_leaf + rho * (t_leaf - z_leaf), u, theta, z)
 
 
-def residual_norm(params: nnx.State, z: Any, qk_only: bool, full_qkv: bool = False) -> jnp.ndarray:
-    """‖θ − z‖₂ over the QKV subset (for logging)."""
-    theta = qkv_subset(params, qk_only, full_qkv)
+def residual_norm(params: nnx.State, z: Any, qk_only: bool, full_qkv: bool = False, subset_filter=None) -> jnp.ndarray:
+    """‖θ − z‖₂ over the consensus subset (for logging)."""
+    theta = qkv_subset(params, qk_only, full_qkv, subset_filter)
     sq = sum(
         jnp.sum((t_leaf - z_leaf) ** 2)
         for t_leaf, z_leaf in zip(jax.tree.leaves(theta), jax.tree.leaves(z), strict=True)

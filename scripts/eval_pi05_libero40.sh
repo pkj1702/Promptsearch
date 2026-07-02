@@ -80,6 +80,15 @@ PY
     KEEP_ARG=(--args.task-descriptions-file "$KEEP_FILE")
 fi
 
+# --- (a) Pre-flight: refuse to start if the port is already in use --------------------
+# Otherwise the readiness probe would connect to a STALE/other server and we'd silently
+# evaluate the WRONG checkpoint (cross-talk). Fail loudly and tell the user to pick a port.
+if (echo > "/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+    echo "FATAL: port $PORT is already in use — another server is listening there." >&2
+    echo "       Pick a free port, e.g.  PORT=$((PORT + 1))  ./scripts/eval_pi05_libero40.sh ..." >&2
+    exit 1
+fi
+
 # --- Launch policy server ---------------------------------------------------
 echo "Starting policy server on port $PORT ..."
 XLA_PYTHON_CLIENT_MEM_FRACTION=0.7 CUDA_VISIBLE_DEVICES="$GPU" \
@@ -92,10 +101,42 @@ SERVER_PID=$!
 trap 'kill $SERVER_PID 2>/dev/null || true; wait $SERVER_PID 2>/dev/null || true' EXIT
 
 echo "Waiting for server to come up (may download the checkpoint on first run) ..."
+# (b) Probe the HTTP /healthz endpoint with curl instead of a bare /dev/tcp connect. A raw
+# TCP open-and-close makes the websockets server log a spurious "opening handshake failed /
+# line without CRLF" traceback; a well-formed GET /healthz avoids it. /healthz only answers
+# once the policy has finished loading, so this is also a true readiness signal.
+UP=0
 for _ in $(seq 1 120); do
-    if (echo > "/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then echo "server up"; break; fi
+    # Fail fast if the server process died (e.g. bad checkpoint path) instead of falsely
+    # reporting "server up" by connecting to some other listener.
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        echo "FATAL: policy server (pid $SERVER_PID) exited before becoming ready." >&2
+        echo "       Check the checkpoint path ($CKPT_DIR) and the server output above." >&2
+        exit 1
+    fi
+    if curl -sf -o /dev/null "http://127.0.0.1:$PORT/healthz" 2>/dev/null; then echo "server up"; UP=1; break; fi
     sleep 5
 done
+[[ "$UP" == 1 ]] || { echo "FATAL: server did not become ready within timeout." >&2; exit 1; }
+
+# (c) Assert the server answering on $PORT is OURS — i.e. the process listening there was
+# launched with our --policy.dir. Guards against a race where another eval grabbed the port
+# between the pre-flight check and our bind, which would silently evaluate the wrong ckpt.
+LISTEN_PIDS=$(ss -ltnp 2>/dev/null | awk -v p=":$PORT\$" '$4 ~ p' | grep -oE 'pid=[0-9]+' | grep -oE '[0-9]+' | sort -u)
+if [[ -z "$LISTEN_PIDS" ]]; then
+    echo "WARNING: could not identify the process listening on $PORT (ss unavailable?); skipping checkpoint-match check." >&2
+else
+    MATCH=0
+    for pid in $LISTEN_PIDS; do
+        if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "--policy.dir $CKPT_DIR"; then MATCH=1; break; fi
+    done
+    if [[ "$MATCH" != 1 ]]; then
+        echo "FATAL: server on port $PORT is NOT serving $CKPT_DIR (listener pids: $LISTEN_PIDS)." >&2
+        echo "       Refusing to eval the wrong checkpoint. Use a dedicated free PORT=." >&2
+        exit 1
+    fi
+    echo "verified: server on port $PORT is serving $CKPT_DIR"
+fi
 
 # --- Run the four suites ----------------------------------------------------
 # shellcheck disable=SC1091

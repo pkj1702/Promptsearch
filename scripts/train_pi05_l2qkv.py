@@ -91,10 +91,14 @@ from libero_task_split import (  # noqa: E402
 class L2Args:
     """Plain-L2 (L2-SP) hyperparameters. Used only in l2_finetune mode."""
 
-    # Coefficient λ for the penalty (λ/2)·Σ‖θ_QKV − z‖². Fixed, applied every step.
+    # Coefficient λ for the penalty (λ/2)·Σ‖θ_G − z‖². Fixed, applied every step.
     lam: float = 0.02
     # qk_only drops the fused K+V projection, penalizing Q-family projections only.
     qk_only: bool = False
+    # Parameter group the L2 penalty acts on. None = QKV (default). Any group name from
+    # _group_filter, e.g. "all" (whole-model L2-SP), "vision", "language", "mlp", "attn".
+    # INDEPENDENT of what is trained (training is always full here).
+    penalty_group: str | None = None
     # Optional separate frozen reference for the penalty. If None, the reference is the
     # weights loaded at init (θ_pre = the --pretrained-path stage-1 checkpoint). Set e.g.
     # to "gs://openpi-assets/checkpoints/pi05_base/params" to anchor on the pi0.5 base.
@@ -218,34 +222,64 @@ def init_train_state(
     return train_state, state_sharding
 
 
-# === frozen reference z = QKV(θ_pre) ========================================
+# === penalty subset selection ===============================================
 
-def make_qkv_reference(state: training_utils.TrainState, l2_args: L2Args) -> Any:
-    """Build the frozen reference z = QKV(θ_pre) as a pure pytree of device arrays.
+def _group_filter(group: str):
+    """Positive nnx filter selecting the params of `group` in the pi0.5 tree (mirrors the
+    table in scripts/train_pi05_taco.py). PaliGemma.img = SigLIP vision; PaliGemma.llm =
+    dual-expert Gemma where *_1 = action expert; action_* / time_mlp = flow-matching head.
+    'all' = every Param (whole-model L2-SP)."""
+    R = nnx_utils.PathRegex
+    llm = R(r".*llm.*")
+    action_expert = R(r".*llm.*_1.*")
+    action_proj = R(r".*(action_in_proj|action_out_proj|time_mlp|state_proj|action_time_mlp).*")
+    table = {
+        "all": nnx.Param,                                     # every trainable param (~3.35B)
+        "vision": R(r".*img.*"),                              # SigLIP vision encoder (~415M)
+        "language": nnx.All(llm, nnx.Not(action_expert)),     # VLM/Gemma-2B prefix expert (~2.51B)
+        "action_expert": action_expert,                       # Gemma-300M action expert (~428M)
+        "action_proj": action_proj,                           # flow-matching projections (~2M)
+        "action_full": nnx.Any(action_expert, action_proj),   # action expert + projections
+        "llm_full": llm,                                      # both experts (~2.94B)
+        "attn": R(r".*llm.*attn.*"),                          # all attention einsums (q/k/v/o)
+        "mlp": R(r".*llm.*mlp.*"),                            # Gemma MLP (not time_mlp)
+        "qkv": R(r".*(qkv_einsum|q_einsum|kv_einsum).*"),     # the QKV subset (default)
+        "norm": R(r".*norm.*"),                              # LayerNorm / adaRMS params (BitFit-ish)
+    }
+    if group not in table:
+        raise SystemExit(f"--l2.penalty-group '{group}' invalid; choose from {sorted(table)}")
+    return table[group]
 
-    Default: the QKV subset of the weights loaded at init (θ_pre = the stage-1 checkpoint).
-    If `l2_args.anchor_path` is set, the QKV leaves are taken from that checkpoint instead,
+
+# === frozen reference z = subset(θ_pre) =====================================
+
+def make_qkv_reference(state: training_utils.TrainState, l2_args: L2Args, subset_filter=None) -> Any:
+    """Build the frozen reference z = subset(θ_pre) as a pure pytree of device arrays.
+
+    Default subset = QKV einsum kernels; pass `subset_filter` to penalize a different group.
+    Default: the subset of the weights loaded at init (θ_pre = the stage-1 checkpoint).
+    If `l2_args.anchor_path` is set, the leaves are taken from that checkpoint instead,
     matched by path against the init structure."""
-    z = _admm.qkv_subset(state.params, l2_args.qk_only, full_qkv=True)
+    z = _admm.qkv_subset(state.params, l2_args.qk_only, full_qkv=True, subset_filter=subset_filter)
     if l2_args.anchor_path is None:
         # qkv_subset returns views that ALIAS state.params buffers; step_fn donates
         # `state`, so an aliasing z triggers a "buffer previously donated" crash. Copy.
         return jax.tree.map(jnp.copy, z)
 
-    logging.info(f"[l2] loading frozen QKV reference from anchor: {l2_args.anchor_path}")
+    logging.info(f"[l2] loading frozen reference from anchor: {l2_args.anchor_path}")
     anchor = _model.restore_params(download.maybe_download(l2_args.anchor_path), restore_type=np.ndarray)
     flat_anchor = traverse_util.flatten_dict(anchor, sep="/")
     flat_z = traverse_util.flatten_dict(z, sep="/")
     missing = [k for k in flat_z if k not in flat_anchor]
     if missing:
-        raise ValueError(f"anchor checkpoint missing {len(missing)} QKV keys, e.g. {missing[:3]}")
+        raise ValueError(f"anchor checkpoint missing {len(missing)} penalty-subset keys, e.g. {missing[:3]}")
     flat_new = {k: jnp.asarray(flat_anchor[k], dtype=jnp.asarray(flat_z[k]).dtype) for k in flat_z}
     return traverse_util.unflatten_dict(flat_new, sep="/")
 
 
-def l2_drift_sq(params: nnx.State, z: Any, qk_only: bool) -> jnp.ndarray:
-    """Σ‖θ_QKV − z‖² over the QKV subset (sum of squared residuals)."""
-    theta = _admm.qkv_subset(params, qk_only, full_qkv=True)
+def l2_drift_sq(params: nnx.State, z: Any, qk_only: bool, subset_filter=None) -> jnp.ndarray:
+    """Σ‖θ_G − z‖² over the penalty subset (sum of squared residuals)."""
+    theta = _admm.qkv_subset(params, qk_only, full_qkv=True, subset_filter=subset_filter)
     return sum(
         jnp.sum((t_leaf - z_leaf) ** 2)
         for t_leaf, z_leaf in zip(jax.tree.leaves(theta), jax.tree.leaves(z), strict=True)
@@ -257,14 +291,16 @@ def l2_drift_sq(params: nnx.State, z: Any, qk_only: bool) -> jnp.ndarray:
 def train_step(
     config: _config.TrainConfig,
     l2_args: L2Args,
+    subset_filter,
     rng: at.KeyArrayLike,
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
     z: Any,
     pen_scale: jnp.ndarray,
 ) -> tuple[training_utils.TrainState, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Forward + backward + Adam update. Adds (λ/2)·Σ‖θ_QKV − z‖² to the loss, scaled by
-    `pen_scale` (0 for pretrain/bc, 1 for active l2_finetune). No dual variable.
+    """Forward + backward + Adam update. Adds (λ/2)·Σ‖θ_G − z‖² over the penalty subset (QKV by
+    default, or `subset_filter`) to the loss, scaled by `pen_scale` (0 for pretrain/bc, 1 for
+    active l2_finetune). No dual variable.
     Returns: (state, task_loss, total_loss, gnorm, penalty, drift)."""
     model = nnx.merge(state.model_def, state.params)
     model.train()
@@ -273,7 +309,7 @@ def train_step(
     def loss_fn(m: _model.BaseModel, rng_: at.KeyArrayLike, obs_, act_):
         task_loss = jnp.mean(m.compute_loss(rng_, obs_, act_, train=True))
         params = nnx.state(m)
-        penalty = 0.5 * l2_args.lam * l2_drift_sq(params, z, l2_args.qk_only)
+        penalty = 0.5 * l2_args.lam * l2_drift_sq(params, z, l2_args.qk_only, subset_filter)
         return task_loss + pen_scale * penalty, (task_loss, penalty)
 
     rng_step = jax.random.fold_in(rng, state.step)
@@ -290,7 +326,7 @@ def train_step(
 
     new_state = dataclasses.replace(state, step=state.step + 1, params=full_params, opt_state=new_opt_state)
     gnorm = optax.global_norm(grads)
-    drift = jnp.sqrt(l2_drift_sq(full_params, z, l2_args.qk_only))
+    drift = jnp.sqrt(l2_drift_sq(full_params, z, l2_args.qk_only, subset_filter))
     return new_state, task_loss, total_loss, gnorm, penalty, drift
 
 
@@ -361,6 +397,40 @@ def build_config(args: CliArgs, task_strings: tuple[str, ...]) -> _config.TrainC
 
 # === main ===================================================================
 
+def _write_hparams(args: CliArgs, config: _config.TrainConfig, task_ids) -> None:
+    """Dump the full hyperparameter set to <checkpoint_dir>/hparams.json (self-documenting
+    checkpoint; written once at training start, independent of wandb)."""
+    import time
+    sched = config.lr_schedule
+    hp = {
+        "exp_name": config.exp_name,
+        "mode": args.mode,
+        "script": pathlib.Path(__file__).name,
+        "cli_args": dataclasses.asdict(args),
+        "resolved": {
+            "config_name": args.config_name,
+            "num_train_steps": config.num_train_steps,
+            "batch_size": config.batch_size,
+            "lr_peak": getattr(sched, "peak_lr", None),
+            "lr_decay": getattr(sched, "decay_lr", None),
+            "lr_warmup_steps": getattr(sched, "warmup_steps", None),
+            "lr_decay_steps": getattr(sched, "decay_steps", None),
+            "fsdp_devices": config.fsdp_devices,
+            "seed": config.seed,
+            "ema_decay": config.ema_decay,
+            "repo_id": config.data.repo_id,
+            "weight_loader": type(config.weight_loader).__name__,
+            "checkpoint_dir": str(config.checkpoint_dir),
+            "num_tasks_trained": len(task_ids),
+            "task_ids_trained": list(task_ids),
+        },
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    p = pathlib.Path(config.checkpoint_dir) / "hparams.json"
+    p.write_text(json.dumps(hp, indent=2, default=str))
+    logging.info(f"Wrote hyperparameters -> {p}")
+
+
 def main(args: CliArgs):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
@@ -403,6 +473,7 @@ def main(args: CliArgs):
     mngr, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir, keep_period=config.keep_period, overwrite=config.overwrite, resume=config.resume
     )
+    _write_hparams(args, config, task_ids)
 
     if config.wandb_enabled:
         wandb.init(
@@ -427,22 +498,30 @@ def main(args: CliArgs):
     if resuming:
         state = _checkpoints.restore_state(mngr, state, data_loader)
 
-    # Frozen reference z = QKV(θ_pre). For non-L2 modes it is inert (pen_scale=0).
-    z = make_qkv_reference(state, args.l2)
-    z = jax.device_put(z, replicated_sharding)
+    # Penalty subset: default = QKV (penalty_filter=None). --l2.penalty-group G penalizes group G
+    # (e.g. "all" = whole-model L2-SP). Independent of what is trained (training is always full).
+    penalty_filter = _group_filter(args.l2.penalty_group) if (is_l2 and args.l2.penalty_group) else None
+
+    # Frozen reference z = subset(θ_pre). For non-L2 modes it is inert (pen_scale=0). FSDP-shard z
+    # the SAME way as the params subset (fsdp_sharding is a deterministic function of leaf shape, so
+    # θ and z stay co-sharded → no resharding in θ−z). With fsdp_devices=1 this is full replication.
+    z_raw = make_qkv_reference(state, args.l2, subset_filter=penalty_filter)
+    z_sharding = sharding.fsdp_sharding(z_raw, mesh, log=False)
+    z = jax.device_put(z_raw, z_sharding)
     if is_l2:
         logging.info(
             f"[l2] penalizing {sum(int(np.prod(jnp.asarray(v).shape)) for v in jax.tree.leaves(z)) / 1e6:.1f}M "
-            f"QKV params (qk_only={args.l2.qk_only}); λ={args.l2.lam} (penalty = λ/2·Σ‖θ−z‖²)"
+            f"params (penalty_subset={args.l2.penalty_group or 'qkv'}, qk_only={args.l2.qk_only}); "
+            f"λ={args.l2.lam} (penalty = λ/2·Σ‖θ−z‖²)"
         )
 
     step_fn = jax.jit(
-        functools.partial(train_step, config, args.l2),
+        functools.partial(train_step, config, args.l2, penalty_filter),
         in_shardings=(
             replicated_sharding,  # rng
             state_sharding,       # state
             data_sharding,        # batch
-            replicated_sharding,  # z
+            z_sharding,           # z
             replicated_sharding,  # pen_scale
         ),
         out_shardings=(state_sharding, replicated_sharding, replicated_sharding, replicated_sharding,
