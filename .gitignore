@@ -3,7 +3,6 @@
 /checkpoints
 /data
 /.claude
-/data
 /wandb
 /scripts/__pycache__
 /src/openpi/__pycache__
