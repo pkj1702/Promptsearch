@@ -1,14 +1,12 @@
-/assets
 /ruff_cache
 /.venv
-/assets
 /checkpoints
 /data
 /.claude
 /data
-/third_party
 /wandb
-/examples
 /scripts/__pycache__
 /src/openpi/__pycache__
 /src/openpi/training/__pycache__
+examples/**/.venv
+examples/**/__pycache__
