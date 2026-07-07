@@ -806,6 +806,37 @@ _CONFIGS = [
         ).get_freeze_filter(),
         ema_decay=None,
     ),
+    # Full fine-tune of pi0.5 on LIBERO-90 (the 90 short-horizon tasks from LIBERO-100,
+    # NOT covered by physical-intelligence/libero which only has the 4x10-task suites).
+    # Dataset: jesbu1/libero_90_lerobot — LeRobot v2.0, same keys/shapes as
+    # physical-intelligence/libero (image, wrist_image, state[8], actions[7], 10 fps),
+    # 3959 episodes / 73 unique instructions (90 tasks share some language strings).
+    # The dataset lives in its OWN lerobot root, kept strictly separate from the
+    # LIBERO-40 cache (/data/aayushi/hf-cache/lerobot) — no cross-contamination.
+    # Every command touching this config needs:
+    #   export HF_LEROBOT_HOME=/data/aayushi/libero90/lerobot
+    # Norm stats must be computed for this dataset before training:
+    #   uv run scripts/compute_norm_stats.py --config-name pi05_libero90
+    TrainConfig(
+        name="pi05_libero90",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotLiberoDataConfig(
+            repo_id="jesbu1/libero_90_lerobot",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        ema_decay=None,
+    ),
     # Base config for simultaneous consensus-ADMM LoRA fine-tuning on LIBERO.
     # The training script (scripts/train_simultaneous_admm.py) instantiates two LoRA banks
     # from this single config and overrides `data.task_name_filter` per bank.
@@ -916,6 +947,35 @@ _CONFIGS = [
         data=LeRobotLiberoDataConfig(
             repo_id="physical-intelligence/libero",
             assets=AssetsConfig(assets_dir="./assets/pi05_libero_low_mem_finetune"),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        batch_size=16,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        ema_decay=None,
+    ),
+    # Pretrain on LIBERO-{goal,object,spatial} (30 of the 40 tasks in
+    # physical-intelligence/libero) MIXED with the full LIBERO-90 dataset
+    # (jesbu1/libero_90_lerobot, which lives in its own lerobot root — see the
+    # pi05_libero90 config above), then BC/TACO-finetune on 3 new LIBERO-10 tasks.
+    # Driver: scripts/train_pi05_taco_libero90mix.py, which builds the two-dataset
+    # ConcatDataset itself (natural proportions); repo_id here names the LIBERO-40
+    # dataset used by the finetune phases and the shared transforms. Norm stats are
+    # computed over the MIXTURE (driver mode=norm_stats) under asset_id "libero90mix".
+    TrainConfig(
+        name="pi05_libero90mix_taco",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotLiberoDataConfig(
+            repo_id="physical-intelligence/libero",
+            assets=AssetsConfig(asset_id="libero90mix"),
             base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=False,
         ),

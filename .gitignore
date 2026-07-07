@@ -11,3 +11,4 @@
 /examples
 /scripts/__pycache__
 /src/openpi/__pycache__
+/src/openpi/training/__pycache__

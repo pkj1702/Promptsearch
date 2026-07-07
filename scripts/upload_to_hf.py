@@ -74,27 +74,58 @@ def main():
 
     api.create_repo(args.model_repo, repo_type="model", private=args.private, exist_ok=True)
     api.create_repo(args.dataset_repo, repo_type="dataset", private=args.private, exist_ok=True)
+    # create_repo(exist_ok=True) does NOT change an existing repo's visibility — enforce it here
+    # so re-running with --public flips a repo that was first made private.
+    for rid, rtype in [(args.model_repo, "model"), (args.dataset_repo, "dataset")]:
+        try:
+            api.update_repo_settings(repo_id=rid, repo_type=rtype, private=args.private)
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] could not set visibility on {rid} (private={args.private}): {e}")
+    print(f"repos set to {'PRIVATE' if args.private else 'PUBLIC'}.")
+
+    # Files already in the repo — skip re-uploading these (only NEW files get uploaded).
+    try:
+        existing = set(api.list_repo_files(args.model_repo, repo_type="model"))
+    except Exception:  # noqa: BLE001
+        existing = set()
 
     for name, base in plan:
         rel = base.relative_to(CKPT_BASE)  # <run>/<step>
-        print(f"\n>>> uploading {rel} ...")
-        api.upload_folder(
-            repo_id=args.model_repo, repo_type="model",
-            folder_path=str(base), path_in_repo=str(rel),
-            ignore_patterns=["train_state", "train_state/*"],
-            commit_message=f"add {rel}",
-        )
-        # run-level metadata (self-documenting): hparams + per-step metrics if present.
-        for extra in ("hparams.json", "train_metrics.jsonl"):
-            fp = CKPT_BASE / name / extra
-            if fp.exists():
-                api.upload_file(path_or_fileobj=str(fp), path_in_repo=f"{name}/{extra}",
+        if any(f.startswith(f"{rel}/params/") for f in existing):
+            print(f"\n>>> {rel}: params already in repo — skipping folder")
+        else:
+            print(f"\n>>> uploading {rel} ...")
+            api.upload_folder(
+                repo_id=args.model_repo, repo_type="model",
+                folder_path=str(base), path_in_repo=str(rel),
+                ignore_patterns=["train_state", "train_state/*"],
+                commit_message=f"add {rel}",
+            )
+        # run-level metadata (hparams + per-step metrics + TACO plot PNGs): upload only if MISSING.
+        extras = [CKPT_BASE / name / f for f in ("hparams.json", "train_metrics.jsonl")]
+        extras += sorted((CKPT_BASE / name).glob("*.png"))  # loss curves, drift, dual/penalty diagnostics
+        for fp in extras:
+            if fp.exists() and f"{name}/{fp.name}" not in existing:
+                print(f"    + {name}/{fp.name}")
+                api.upload_file(path_or_fileobj=str(fp), path_in_repo=f"{name}/{fp.name}",
                                 repo_id=args.model_repo, repo_type="model",
-                                commit_message=f"add {name}/{extra}")
-    print(f"\n>>> uploading libero_eval ...")
-    api.upload_folder(repo_id=args.dataset_repo, repo_type="dataset",
-                      folder_path=str(EVAL_DIR), path_in_repo=".",
-                      commit_message="add libero_eval results + videos")
+                                commit_message=f"add {name}/{fp.name}")
+
+    # libero_eval (dataset repo): skip entirely if nothing is new; else one upload_folder
+    # (which server-dedups the already-present files, so nothing is re-transferred).
+    try:
+        eval_existing = set(api.list_repo_files(args.dataset_repo, repo_type="dataset"))
+    except Exception:  # noqa: BLE001
+        eval_existing = set()
+    eval_rel = {str(p.relative_to(EVAL_DIR)) for p in EVAL_DIR.rglob("*") if p.is_file()}
+    new_eval = eval_rel - eval_existing
+    if new_eval:
+        print(f"\n>>> libero_eval: {len(new_eval)} new files -> {args.dataset_repo}")
+        api.upload_folder(repo_id=args.dataset_repo, repo_type="dataset",
+                          folder_path=str(EVAL_DIR), path_in_repo=".",
+                          commit_message="add/update libero_eval results + videos")
+    else:
+        print(f"\n>>> libero_eval: all {len(eval_rel)} files already in repo — skipping")
     print("\nDONE.")
 
 
