@@ -100,7 +100,6 @@ from train_pi05_taco import (  # noqa: E402
     TacoArgs,
     _group_filter,
     _group_freeze_filter,
-    _pytree_l2_diff,
     consensus_step,
     dual_step,
     init_logging,
@@ -109,10 +108,11 @@ from train_pi05_taco import (  # noqa: E402
     train_step,
 )
 
-# init_train_state from the offload variant: it shards the loaded checkpoint weights
+# From the offload variant: init_train_state shards the loaded checkpoint weights
 # across GPUs before the jitted init instead of replicating a full fp32 copy per card
-# (which OOMs 48GB cards at startup).
-from train_pi05_taco_offload import init_train_state  # noqa: E402
+# (which OOMs 48GB cards at startup); _pytree_l2_diff is the numpy version that works
+# on host-offloaded (pinned_host) trees, where eager jnp ops fail.
+from train_pi05_taco_offload import _pytree_l2_diff, init_train_state  # noqa: E402
 
 LIBERO40_REPO_ID = "physical-intelligence/libero"
 # Pretrain suites from the LIBERO-40 dataset. "long" (= LIBERO-10, ids 0..9) is
@@ -180,22 +180,23 @@ class CliArgs:
 
 
 def _dual_stats_tree(u: Any) -> dict[str, float]:
-    """Summary stats of the dual variable u, one leaf at a time — never concatenated
-    (that would materialize a full ~13GB model copy when --taco.penalty-group=all) and
-    never all-leaves-resident at once (u may live in host RAM with --offload-consensus;
-    the float() per leaf forces completion so at most one leaf's device buffer is live)."""
+    """Summary stats of the dual variable u, one leaf at a time, in NUMPY — never
+    concatenated (that would materialize a full ~13GB model copy when
+    --taco.penalty-group=all) and never via jnp ops on the leaves: eager jax ops on
+    pinned_host arrays (--offload-consensus) fail with INVALID_ARGUMENT, so
+    host-offloaded u must be reduced on the CPU via device_get."""
     n = 0
     total = 0.0
     total_sq = 0.0
     u_min = float("inf")
     u_max = float("-inf")
     for leaf in jax.tree.leaves(u):
-        x = leaf.reshape(-1)
+        x = np.asarray(jax.device_get(leaf)).ravel()
         n += x.size
-        total += float(jnp.sum(x))
-        total_sq += float(jnp.sum(x * x))
-        u_min = min(u_min, float(jnp.min(x)))
-        u_max = max(u_max, float(jnp.max(x)))
+        total += float(x.sum(dtype=np.float64))
+        total_sq += float(np.sum(np.square(x, dtype=np.float64)))
+        u_min = min(u_min, float(x.min()))
+        u_max = max(u_max, float(x.max()))
     mean = total / n
     var = max(total_sq / n - mean * mean, 0.0)
     return {"u_mean": mean, "u_std": var**0.5, "u_min": u_min, "u_max": u_max}

@@ -382,9 +382,15 @@ def consensus_step(taco_args: TacoArgs, subset_filter, state: training_utils.Tra
     return jax.tree.map(lambda t, p: 0.5 * (t + p), theta, theta_pre)
 
 
-def _pytree_l2_diff(a: Any, b: Any) -> jnp.ndarray:
-    """‖a − b‖₂ over matching pytrees (for the adaptive-ρ dual residual s = ρ·‖Δz‖)."""
-    return jnp.sqrt(sum(jnp.sum((x - y) ** 2) for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True)))
+def _pytree_l2_diff(a: Any, b: Any) -> float:
+    """‖a − b‖₂ over matching pytrees (for the adaptive-ρ dual residual s = ρ·‖Δz‖).
+    Computed leaf-wise in NUMPY: the trees may be host-offloaded (pinned_host), where
+    eager jnp ops fail — see compute_dual_stats."""
+    total = 0.0
+    for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True):
+        d = np.asarray(jax.device_get(x), dtype=np.float64) - np.asarray(jax.device_get(y), dtype=np.float64)
+        total += float(np.sum(d * d))
+    return float(np.sqrt(total))
 
 
 def compute_penalty_components(params: Any, u: Any, z: Any, rho: float, qk_only: bool,
@@ -401,23 +407,24 @@ def compute_penalty_components(params: Any, u: Any, z: Any, rho: float, qk_only:
 
 
 def compute_dual_stats(u: Any) -> dict[str, float]:
-    """Summary statistics of the dual variable u, one leaf at a time.
+    """Summary statistics of the dual variable u, one leaf at a time, in NUMPY.
     Unlike train_pi05_taco.compute_dual_stats this never concatenates u into a single
-    array: with --taco.penalty-group all (and/or host-offloaded u) that flatten would
-    materialize a full ~13GB model copy in VRAM. The float() per leaf forces completion
-    so at most one leaf's device buffer is live at a time."""
+    array (with --taco.penalty-group all that flatten would materialize a full ~13GB
+    model copy), and it never runs jnp ops on the leaves: eager jax ops on pinned_host
+    arrays fail with INVALID_ARGUMENT ("layout for this output is not set to host
+    memory"), so host-offloaded u must be reduced on the CPU via device_get."""
     n = 0
     total = 0.0
     total_sq = 0.0
     u_min = float("inf")
     u_max = float("-inf")
     for leaf in jax.tree.leaves(u):
-        x = leaf.reshape(-1)
+        x = np.asarray(jax.device_get(leaf)).ravel()
         n += x.size
-        total += float(jnp.sum(x))
-        total_sq += float(jnp.sum(x * x))
-        u_min = min(u_min, float(jnp.min(x)))
-        u_max = max(u_max, float(jnp.max(x)))
+        total += float(x.sum(dtype=np.float64))
+        total_sq += float(np.sum(np.square(x, dtype=np.float64)))
+        u_min = min(u_min, float(x.min()))
+        u_max = max(u_max, float(x.max()))
     mean = total / n
     var = max(total_sq / n - mean * mean, 0.0)
     return {"u_mean": mean, "u_std": var**0.5, "u_min": u_min, "u_max": u_max}
