@@ -104,11 +104,15 @@ from train_pi05_taco import (  # noqa: E402
     consensus_step,
     dual_step,
     init_logging,
-    init_train_state,
     make_qkv_reference,
     plot_training_metrics,
     train_step,
 )
+
+# init_train_state from the offload variant: it shards the loaded checkpoint weights
+# across GPUs before the jitted init instead of replicating a full fp32 copy per card
+# (which OOMs 48GB cards at startup).
+from train_pi05_taco_offload import init_train_state  # noqa: E402
 
 LIBERO40_REPO_ID = "physical-intelligence/libero"
 # Pretrain suites from the LIBERO-40 dataset. "long" (= LIBERO-10, ids 0..9) is

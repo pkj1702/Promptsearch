@@ -11,6 +11,53 @@ For all models, we provide _base model_ checkpoints, pre-trained on 10k+ hours o
 
 This is an experiment: $\pi_0$ was developed for our own robots, which differ from the widely used platforms such as [ALOHA](https://tonyzhaozh.github.io/aloha/) and [DROID](https://droid-dataset.github.io/), and though we are optimistic that researchers and practitioners will be able to run creative new experiments adapting $\pi_0$ to their own platforms, we do not expect every such attempt to be successful. All this is to say: $\pi_0$ may or may not work for you, but you are welcome to try it and see!
 
+## TACO Continual-Learning Fine-Tuning (this fork)
+
+This fork adds **TACO**, a continual-learning fine-tuning method for π₀.₅ on LIBERO: a *one-sided consensus-ADMM* penalty. The model is fully fine-tuned on new tasks while a method-of-multipliers drift penalty `u·(θ−z) + (ρ/2)‖θ−z‖²` pulls a chosen parameter subset (QKV attention kernels by default) back toward a frozen pretrained reference θ_pre, trading transfer to new tasks against forgetting of pretraining tasks. The plain BC finetune of the same script is the clean forgetting baseline. Core ADMM ops live in `src/openpi/training/admm.py`.
+
+### Pipelines
+
+Every experiment is three phases driven by one script: **pretrain** (full finetune of π₀.₅ base on the pretraining task set → θ_pre), **bc_finetune** (plain finetune on the new tasks, baseline), and **taco_finetune** (same, plus the drift penalty anchored at θ_pre). Two curricula are provided:
+
+**1. LIBERO-40 holdout split — `scripts/train_pi05_taco.py`** (config `pi05_libero_taco`).
+Pretrains on a seeded N-of-10-per-suite split of the 40 tasks in `physical-intelligence/libero`; finetunes on the held-out complement. The split is derived from `--split-seed` alone (single source of truth: `scripts/libero_task_split.py`, shared with eval — tasks always cross the train/eval boundary as *strings*, never indices).
+
+```bash
+uv run scripts/train_pi05_taco.py --mode pretrain      --exp-name pre_seed7  --split-seed 7
+uv run scripts/train_pi05_taco.py --mode bc_finetune   --exp-name bc_seed7   --split-seed 7 --pretrained-path <pre-ckpt>/params
+uv run scripts/train_pi05_taco.py --mode taco_finetune --exp-name taco_seed7 --split-seed 7 --pretrained-path <pre-ckpt>/params --taco.rho 0.02
+```
+
+**2. LIBERO-90 mixture — `scripts/train_pi05_taco_libero90mix.py`** (config `pi05_libero90mix_taco`).
+Pretrains on LIBERO-{goal,object,spatial} (30 of the 40 tasks) **mixed with all of LIBERO-90** ([`jesbu1/libero_90_lerobot`](https://huggingface.co/datasets/jesbu1/libero_90_lerobot), ~747k frames total, natural proportions); finetunes on 3 long-horizon LIBERO-10 tasks (pot-on-stove, mugs-on-plates, items-into-basket — overridable via `--finetune-tasks`). The LIBERO-90 dataset lives in its own LeRobot root (`--libero90-root`, default `/data/aayushi/libero90/lerobot`), kept strictly separate from the LIBERO-40 cache. Norm stats must be computed over the mixture first:
+
+```bash
+uv run scripts/train_pi05_taco_libero90mix.py --mode norm_stats    --exp-name stats
+uv run scripts/train_pi05_taco_libero90mix.py --mode pretrain      --exp-name l90mix_pre
+uv run scripts/train_pi05_taco_libero90mix.py --mode bc_finetune   --exp-name l90mix_bc   --pretrained-path <pre-ckpt>/params
+uv run scripts/train_pi05_taco_libero90mix.py --mode taco_finetune --exp-name l90mix_taco --pretrained-path <pre-ckpt>/params --taco.rho 0.02
+```
+
+### Key flags
+
+| Flag | Meaning |
+|------|---------|
+| `--taco.rho` | Penalty strength ρ (start lower, e.g. 0.005–0.02, when the penalty covers more parameters) |
+| `--taco.penalty-group` | Parameter subset the penalty/consensus act on: default QKV; `all`, `vision`, `language`, `attn`, `mlp`, … |
+| `--taco.dual-period` / `--taco.consensus-period` | Cadence of the dual update u ← u + ρ(θ−z) and the moving consensus z ← (θ+θ_pre)/2 |
+| `--taco.anchor-path` | Anchor the penalty on a different checkpoint than `--pretrained-path` (e.g. π₀.₅ base) |
+| `--taco.adaptive-rho` / `--taco.warmup-steps` | Boyd residual-balancing for ρ / steps before the penalty engages |
+| `--trainable-group` | Train ONLY this parameter group (independent of the penalty subset); default = full finetune |
+| `--fsdp-devices N` | Shard model/optimizer/consensus state across N GPUs |
+
+### Low-VRAM variants (e.g. 2× L40S 48GB)
+
+`--taco.penalty-group all` makes θ_pre/z/u three full-model fp32 copies (~40 GB), which does not fit small cards. `scripts/train_pi05_taco_offload.py` and `scripts/train_pi05_taco_libero90mix_offload.py` are copies of the two drivers whose `--offload-consensus` (default ON) pins those arrays in **host RAM** (`pinned_host` memory kind) and streams them over PCIe into each jitted step, so only the FSDP-sharded train state (~27 GB/card at `--fsdp-devices 2`) occupies VRAM. Training math is identical; cost is PCIe streaming time. Requires free host RAM ≥ the offloaded arrays. Run with `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 --fsdp-devices 2 --batch-size 8`; use `--no-offload-consensus` for pretrain/bc modes (the arrays are inert there).
+
+### Evaluation
+
+Evaluate with the standard openpi flow (`scripts/serve_policy.py` + `examples/libero/main.py`, see [examples/libero](examples/libero/README.md)); `scripts/eval_pi05_libero40.sh` drives the LIBERO-40 suites and matches tasks against `task.language` strings from the same split module. Checkpoints self-document via `hparams.json` and `train_metrics.jsonl` (+ loss/penalty/dual plots) written next to the saved params.
+
 ## Updates
 
 - [Sept 2025] We released PyTorch support in openpi.
@@ -50,6 +97,15 @@ GIT_LFS_SKIP_SMUDGE=1 uv pip install -e .
 ```
 
 NOTE: `GIT_LFS_SKIP_SMUDGE=1` is needed to pull LeRobot as a dependency.
+
+## Setting up LIBERO eval environment
+```bash
+uv venv --python 3.8 examples/libero/.venv
+source examples/libero/.venv/bin/activate
+uv pip sync examples/libero/requirements.txt third_party/libero/requirements.txt \
+  --extra-index-url https://download.pytorch.org/whl/cu113 --index-strategy=unsafe-best-match
+uv pip install -e packages/openpi-client -e third_party/libero
+```
 
 **Docker**: As an alternative to uv installation, we provide instructions for installing openpi using Docker. If you encounter issues with your system setup, consider using Docker to simplify installation. See [Docker Setup](docs/docker.md) for more details.
 

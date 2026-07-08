@@ -273,10 +273,17 @@ def init_train_state(
     state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=False)
     partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    # Shard the loaded weights like the params inside the output state BEFORE the jitted
+    # init. train_pi05_taco.py passes them replicated — a full fp32 copy per device
+    # (~13.4GB), fine on 80GB A100s but a third of a 48GB card. fsdp_sharding is a
+    # deterministic function of leaf shape, so these shardings match the state's param
+    # shardings and the donated input buffers are reused for the output.
+    params_sharding = sharding.fsdp_sharding(partial_params, mesh, log=False)
+    partial_params = jax.device_put(partial_params, params_sharding)
     train_state = jax.jit(
         init,
         donate_argnums=(1,),
-        in_shardings=replicated_sharding,
+        in_shardings=(replicated_sharding, params_sharding),
         out_shardings=state_sharding,
     )(init_rng, partial_params)
     return train_state, state_sharding
