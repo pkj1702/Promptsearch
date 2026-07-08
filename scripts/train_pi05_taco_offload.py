@@ -743,56 +743,46 @@ def main(args: CliArgs):
             f"adaptive_rho={'off' if args.taco.adaptive_rho <= 0 else f'τ={args.taco.adaptive_rho},μ={args.taco.adaptive_mu}'}"
         )
 
-    # In-time loading wrappers: _fetch copies a host-stored pytree to VRAM inside the
-    # jitted computation right before use; _store writes results straight back to host.
-    # Both are no-ops without --offload-consensus, making the jits identical to
-    # train_pi05_taco.py's.
+    # In-time loading, EAGER-transfer form: _fetch copies a host-stored pytree to VRAM
+    # right before a jitted call, _store writes a jit result straight back to host —
+    # the jits themselves stay pure-device, identical to train_pi05_taco.py's.
+    # Do NOT pass pinned_host operands into the jits directly: XLA's host_offloader
+    # pass then converts neighboring ops — including the FSDP all-gather collectives —
+    # into "host compute", which is glacially slow and hangs multi-GPU runs at the
+    # first step. Both wrappers are no-ops without --offload-consensus.
     def _fetch(tree):
         return jax.device_put(tree, consensus_sharding) if args.offload_consensus else tree
 
     def _store(tree):
         return jax.device_put(tree, stored_sharding) if args.offload_consensus else tree
 
-    def _step(rng_, state_, batch_, u_, z_, rho_scale_, rho_):
-        return train_step(config, args.taco, consensus_filter, rng_, state_, batch_, _fetch(u_), _fetch(z_),
-                          rho_scale_, rho_)
-
     step_fn = jax.jit(
-        _step,
+        functools.partial(train_step, config, args.taco, consensus_filter),
         in_shardings=(
             replicated_sharding,  # rng
             state_sharding,       # state
             data_sharding,        # batch
-            stored_sharding,      # u (host when offloading)
-            stored_sharding,      # z (host when offloading)
+            consensus_sharding,   # u (throwaway device copy when offloading)
+            consensus_sharding,   # z (throwaway device copy when offloading)
             replicated_sharding,  # rho_scale
             replicated_sharding,  # rho
         ),
         out_shardings=(state_sharding, replicated_sharding, replicated_sharding, replicated_sharding,
                        replicated_sharding, replicated_sharding),
+        # When offloading, u/z arrive as throwaway device copies — donate them too so
+        # XLA can reuse their buffers instead of holding them alongside the outputs.
+        donate_argnums=(1, 3, 4) if args.offload_consensus else (1,),
+    )
+    dual_fn = jax.jit(
+        functools.partial(dual_step, args.taco, consensus_filter),
+        in_shardings=(state_sharding, consensus_sharding, consensus_sharding, replicated_sharding),
+        out_shardings=(consensus_sharding, replicated_sharding, replicated_sharding, replicated_sharding),
         donate_argnums=(1,),
     )
-
-    def _dual(state_, u_, z_, rho_):
-        new_u, drift_, dual_norm_, dual_max_ = dual_step(args.taco, consensus_filter, state_, _fetch(u_),
-                                                         _fetch(z_), rho_)
-        return _store(new_u), drift_, dual_norm_, dual_max_
-
-    dual_fn = jax.jit(
-        _dual,
-        in_shardings=(state_sharding, stored_sharding, stored_sharding, replicated_sharding),
-        out_shardings=(stored_sharding, replicated_sharding, replicated_sharding, replicated_sharding),
-        # Donating a pinned-host input into a device computation is not supported.
-        donate_argnums=() if args.offload_consensus else (1,),
-    )
-
-    def _consensus(state_, theta_pre_):
-        return _store(consensus_step(args.taco, consensus_filter, state_, _fetch(theta_pre_)))
-
     consensus_fn = jax.jit(
-        _consensus,
-        in_shardings=(state_sharding, stored_sharding),
-        out_shardings=stored_sharding,
+        functools.partial(consensus_step, args.taco, consensus_filter),
+        in_shardings=(state_sharding, consensus_sharding),
+        out_shardings=consensus_sharding,
     )
 
     start_step = int(state.step)
@@ -811,14 +801,16 @@ def main(args: CliArgs):
             rho_scale = jnp.float32(1.0 if (is_taco and step >= args.taco.warmup_steps) else 0.0)
             rho = jnp.float32(rho_val)
             rng_step = jax.random.fold_in(train_rng, state.step)
-            state, task_loss, total_loss, gnorm, linear_loss, quad_loss = step_fn(rng_step, state, batch, u, z, rho_scale, rho)
+            state, task_loss, total_loss, gnorm, linear_loss, quad_loss = step_fn(
+                rng_step, state, batch, _fetch(u), _fetch(z), rho_scale, rho)
             # consensus z-update: z ← (subset(θ_current) + θ_pre)/2 every `consensus_every` steps
             # (consensus_period=0 → every step).
             if is_taco and (step + 1) % consensus_every == 0:
-                z = consensus_fn(state, theta_pre)
+                z = _store(consensus_fn(state, _fetch(theta_pre)))
             # dual update: u ← u + ρ(θ − z) every dual_period steps (uses the current z).
             if is_taco and (step + 1) % args.taco.dual_period == 0:
-                u, drift, dual_norm, dual_max = dual_fn(state, u, z, rho)
+                new_u, drift, dual_norm, dual_max = dual_fn(state, _fetch(u), _fetch(z), rho)
+                u = _store(new_u)
                 # adaptive ρ (Boyd residual balancing): r=‖θ−z‖ (=drift), s=ρ·‖Δz‖ over the dual window.
                 if args.taco.adaptive_rho > 0:
                     r = float(drift)
