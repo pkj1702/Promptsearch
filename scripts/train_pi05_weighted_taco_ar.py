@@ -5,7 +5,7 @@ FROZEN reference z = θ_pre, the consensus target is a per-parameter diagonal-Fi
 ("importance") weighted blend of the pretrained weights θ_pre and the LIVE finetuning
 weights θ_ft:
 
-    z_j = (Ω_old,j · θ_pre,j + β · Ω_new,j · θ_ft,j) / (Ω_old,j + β · Ω_new,j + eps)
+    z_j = (Ω_old,j · θ_pre,j + (β · Ω_new,j + eps) · θ_ft,j) / (Ω_old,j + β · Ω_new,j + eps)
     Ω_j = E[(∂L_BC/∂θ_j)²]                    (diagonal Fisher; BC-loss grad², averaged)
 
 Intuition (per QKV parameter j): params important for the OLD tasks (large Ω_old) are
@@ -245,14 +245,17 @@ def make_qkv_reference(state: training_utils.TrainState, wargs: WTacoArgs, subse
     missing = [k for k in flat_z if k not in flat_anchor]
     if missing:
         raise ValueError(f"anchor checkpoint missing {len(missing)} QKV keys, e.g. {missing[:3]}")
-    flat_new = {k: jnp.asarray(flat_anchor[k], dtype=jnp.asarray(flat_z[k]).dtype) for k in flat_z}
+    # keep anchor leaves on host (numpy); the caller's device_put shards them across the mesh
+    flat_new = {k: np.asarray(flat_anchor[k], dtype=jnp.asarray(flat_z[k]).dtype) for k in flat_z}
     return traverse_util.unflatten_dict(flat_new, sep="/")
 
 
 # === diagonal Fisher Ω = E[(∂L_BC/∂θ)²] over the QKV subset =================
 
-def make_fisher_step(config: _config.TrainConfig, wargs: WTacoArgs, subset_filter=None):
-    """Jitted: squared BC-loss gradient over the chosen subset for one batch."""
+def make_fisher_step(config: _config.TrainConfig, wargs: WTacoArgs, subset_filter=None, out_shardings=None):
+    """Jitted: squared BC-loss gradient over the chosen subset for one batch.
+    out_shardings keeps the squared-grad tree FSDP-sharded — without it XLA may emit the
+    output replicated, which OOMs on the big leaves with subset=all."""
     def fisher_step(rng, state: training_utils.TrainState, batch):
         model = nnx.merge(state.model_def, state.params)
         model.train()
@@ -266,7 +269,7 @@ def make_fisher_step(config: _config.TrainConfig, wargs: WTacoArgs, subset_filte
         g_qkv = _admm.qkv_subset(grads, wargs.qk_only, full_qkv=True, subset_filter=subset_filter)
         return jax.tree.map(lambda g: g * g, g_qkv)
 
-    return jax.jit(fisher_step)
+    return jax.jit(fisher_step, out_shardings=out_shardings)
 
 
 def compute_fisher(fisher_step, rng, state, loader_iter, n_batches: int, mesh) -> Any:
@@ -282,9 +285,16 @@ def compute_fisher(fisher_step, rng, state, loader_iter, n_batches: int, mesh) -
 
 
 def weighted_z(theta_pre, theta_ft, omega_old, omega_new, beta: float, eps: float) -> Any:
-    """z_j = (Ω_old·θ_pre + β·Ω_new·θ_ft) / (Ω_old + β·Ω_new + eps), leaf-wise over QKV."""
+    """z_j = Fisher-weighted CONVEX blend of θ_pre and θ_ft, leaf-wise over the subset.
+
+    eps enters as a small weight ON θ_ft (numerator AND denominator), so z is always a
+    convex combination: where both Fishers vanish, z → θ_ft (the param is free, no pull).
+    With eps only in the denominator (the previous form), every parameter with
+    Ω ≪ eps had z → 0 — i.e. the penalty pulled most of the network toward ZERO
+    (squared-grad Fisher values are typically 1e-12..1e-8, at or below eps=1e-8),
+    which destroyed the model (drift 4785 at step 0, 0% success everywhere)."""
     return jax.tree.map(
-        lambda tp, tf, oo, on: (oo * tp + beta * on * tf) / (oo + beta * on + eps),
+        lambda tp, tf, oo, on: (oo * tp + (beta * on + eps) * tf) / (oo + beta * on + eps),
         theta_pre, theta_ft, omega_old, omega_new,
     )
 
@@ -295,6 +305,7 @@ def train_step(
     config: _config.TrainConfig,
     wargs: WTacoArgs,
     subset_filter,
+    param_sharding,
     rng: at.KeyArrayLike,
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
@@ -323,16 +334,26 @@ def train_step(
     new_params = optax.apply_updates(params, updates)
     nnx.update(model, new_params)
     full_params = nnx.state(model)
+    # Pin the reassembled full param tree to the FSDP sharding. Without this, XLA's
+    # propagation materializes it replicated (a 16GB/GPU temp = the whole ~4B-param tree)
+    # before resharding to the state out_sharding.
+    if param_sharding is not None:
+        full_params = jax.lax.with_sharding_constraint(full_params, param_sharding)
 
     new_state = dataclasses.replace(state, step=state.step + 1, params=full_params, opt_state=new_opt_state)
     gnorm = optax.global_norm(grads)
     return new_state, task_loss, total_loss, gnorm
 
 
-def dual_step(wargs: WTacoArgs, subset_filter, state: training_utils.TrainState, u: Any, z: Any):
-    """u ← u + ρ (θ − z) and diagnostics."""
-    new_u = _admm.dual_update(u, state.params, z, wargs.rho, wargs.qk_only, full_qkv=True, subset_filter=subset_filter)
-    drift = _admm.residual_norm(state.params, z, wargs.qk_only, full_qkv=True, subset_filter=subset_filter)
+def dual_step(wargs: WTacoArgs, theta_ft: Any, u: Any, z: Any):
+    """u ← u + ρ (θ_ft − z) and diagnostics. Takes the pre-extracted penalty subset, NOT the
+    full TrainState: passing all ~4B params through this jit boundary made XLA materialize
+    the tree replicated (16GB/GPU) even though only the subset is consumed."""
+    new_u = jax.tree.map(lambda u_leaf, t_leaf, z_leaf: u_leaf + wargs.rho * (t_leaf - z_leaf), u, theta_ft, z)
+    drift = jnp.sqrt(sum(
+        jnp.sum((t_leaf - z_leaf) ** 2)
+        for t_leaf, z_leaf in zip(jax.tree.leaves(theta_ft), jax.tree.leaves(z), strict=True)
+    ))
     return new_u, drift, _admm.dual_norm(new_u)
 
 
@@ -465,22 +486,37 @@ def main(args: CliArgs):
     # Penalty/Fisher subset: None ⇒ QKV einsum kernels (back-compat); else the chosen group.
     subset_filter = None if args.wtaco.subset == "qkv" else _group_filter(args.wtaco.subset)
 
+    # ---- weighted-TACO setup: θ_pre, Fisher Ω_old/Ω_new, initial z, dual u ----
+    # FSDP-shard θ_pre/z/u (and Ω via sharded grads) the same way as the params subset —
+    # with subset=all, replicating five full-size trees per GPU OOMs. fsdp_sharding is a
+    # deterministic function of leaf shape, so θ, z, u and Ω stay co-sharded.
+    theta_pre_raw = make_qkv_reference(state, args.wtaco, subset_filter)
+    consensus_sharding = sharding.fsdp_sharding(theta_pre_raw, mesh, log=False)
+    theta_pre = jax.device_put(theta_pre_raw, consensus_sharding)
+
     step_fn = jax.jit(
-        functools.partial(train_step, config, args.wtaco, subset_filter),
+        functools.partial(train_step, config, args.wtaco, subset_filter, state_sharding.params),
         in_shardings=(replicated_sharding, state_sharding, data_sharding,
-                      replicated_sharding, replicated_sharding, replicated_sharding),
+                      consensus_sharding, consensus_sharding, replicated_sharding),
         out_shardings=(state_sharding, replicated_sharding, replicated_sharding, replicated_sharding),
         donate_argnums=(1,),
     )
 
-    # ---- weighted-TACO setup: θ_pre, Fisher Ω_old/Ω_new, initial z, dual u ----
-    theta_pre = jax.device_put(make_qkv_reference(state, args.wtaco, subset_filter), replicated_sharding)
-    z = jax.tree.map(jnp.copy, theta_pre)   # inert default (used if not weighted_taco)
-    u = jax.tree.map(jnp.zeros_like, z)
     omega_old = omega_new = None
-    fisher_step = make_fisher_step(config, args.wtaco, subset_filter) if is_w else None
+    fisher_step = make_fisher_step(config, args.wtaco, subset_filter, out_shardings=consensus_sharding) if is_w else None
     new_loader_iter = None
-    if is_w:
+    if not is_w:
+        # Inert defaults for non-weighted modes. Allocate z/u already sharded (out_shardings
+        # under jit) — a plain jnp.copy/zeros_like can materialize each full leaf on one
+        # device first, which OOMs with subset=all. In weighted mode z/u are built AFTER the
+        # Fisher passes (from weighted_z); allocating them here would waste ~13GB/GPU while
+        # the Fisher backward passes run, which is exactly what OOMed.
+        _init_zu = jax.jit(
+            lambda t: (jax.tree.map(jnp.copy, t), jax.tree.map(jnp.zeros_like, t)),
+            out_shardings=(consensus_sharding, consensus_sharding),
+        )
+        z, u = _init_zu(theta_pre)
+    else:
         logging.info(f"[wtaco] estimating Ω_old at θ_pre over {len(pretrain_strings)} pretrain tasks "
                      f"({args.wtaco.fisher_batches} batches)...")
         old_iter = iter(build_task_loader(config, pretrain_strings, data_sharding))
@@ -488,11 +524,20 @@ def main(args: CliArgs):
         logging.info("[wtaco] estimating initial Ω_new over the finetune tasks...")
         new_loader_iter = iter(build_task_loader(config, task_strings, data_sharding))
         omega_new = compute_fisher(fisher_step, fisher_rng, state, new_loader_iter, args.wtaco.fisher_batches, mesh)
+        # JIT the z recompute and dual update: run eagerly, the unfused tree_maps
+        # materialize several full-size intermediate trees at once (16GB replicated
+        # allocs) — under jit they fuse into a single sharded output allocation.
+        weighted_z_fn = jax.jit(
+            functools.partial(weighted_z, beta=args.wtaco.beta, eps=args.wtaco.eps),
+            in_shardings=(consensus_sharding,) * 4,
+            out_shardings=consensus_sharding)
+        dual_step_fn = jax.jit(
+            functools.partial(dual_step, args.wtaco),
+            in_shardings=(consensus_sharding,) * 3,
+            out_shardings=(consensus_sharding, replicated_sharding, replicated_sharding))
         theta_ft = _admm.qkv_subset(state.params, args.wtaco.qk_only, full_qkv=True, subset_filter=subset_filter)
-        z = jax.device_put(
-            weighted_z(theta_pre, theta_ft, omega_old, omega_new, args.wtaco.beta, args.wtaco.eps),
-            replicated_sharding)
-        u = jax.tree.map(jnp.zeros_like, z)
+        z = weighted_z_fn(theta_pre, theta_ft, omega_old, omega_new)
+        u = jax.jit(lambda t: jax.tree.map(jnp.zeros_like, t), out_shardings=consensus_sharding)(z)
         n_qkv = sum(int(np.prod(jnp.asarray(v).shape)) for v in jax.tree.leaves(z)) / 1e6
         logging.info(f"[wtaco] penalizing {n_qkv:.1f}M params (subset={args.wtaco.subset}); ρ={args.wtaco.rho}, β={args.wtaco.beta}, "
                      f"dual_period={args.wtaco.dual_period}, fisher_refresh={args.wtaco.fisher_refresh}")
@@ -515,16 +560,20 @@ def main(args: CliArgs):
         if is_w:
             # refresh Ω_new on the live model every fisher_refresh steps
             if args.wtaco.fisher_refresh > 0 and (step + 1) % args.wtaco.fisher_refresh == 0:
+                # Free the stale Ω_new (and z, iff the dual block below rebuilds it this same
+                # step) BEFORE the Fisher backward: its ~16GB temp arena fits at init but not
+                # mid-training with every tree resident (OOM at the first refresh otherwise).
+                omega_new = None
+                if (step + 1) % args.wtaco.dual_period == 0:
+                    z = None
                 omega_new = compute_fisher(fisher_step, jax.random.fold_in(fisher_rng, step + 1),
                                            state, new_loader_iter, args.wtaco.fisher_batches, mesh)
             # recompute the weighted consensus z from live θ_ft, then dual update u
             if (step + 1) % args.wtaco.dual_period == 0:
                 with sharding.set_mesh(mesh):
                     theta_ft = _admm.qkv_subset(state.params, args.wtaco.qk_only, full_qkv=True, subset_filter=subset_filter)
-                    z = jax.device_put(
-                        weighted_z(theta_pre, theta_ft, omega_old, omega_new, args.wtaco.beta, args.wtaco.eps),
-                        replicated_sharding)
-                    u, drift, dual_norm = dual_step(args.wtaco, subset_filter, state, u, z)
+                    z = weighted_z_fn(theta_pre, theta_ft, omega_old, omega_new)
+                    u, drift, dual_norm = dual_step_fn(theta_ft, u, z)
 
         info = jax.device_get({"task_loss": task_loss, "total_loss": total_loss, "grad_norm": gnorm,
                                "rho_scale": rho_scale, "drift": drift, "dual_norm": dual_norm})
