@@ -287,7 +287,8 @@ def make_qkv_reference(state: training_utils.TrainState, taco_args: TacoArgs, su
     missing = [k for k in flat_z if k not in flat_anchor]
     if missing:
         raise ValueError(f"anchor checkpoint missing {len(missing)} QKV keys, e.g. {missing[:3]}")
-    flat_new = {k: jnp.asarray(flat_anchor[k], dtype=jnp.asarray(flat_z[k]).dtype) for k in flat_z}
+    # keep anchor leaves on host (numpy); the caller's device_put shards them across the mesh
+    flat_new = {k: np.asarray(flat_anchor[k], dtype=jnp.asarray(flat_z[k]).dtype) for k in flat_z}
     return traverse_util.unflatten_dict(flat_new, sep="/")
 
 
@@ -665,8 +666,13 @@ def main(args: CliArgs):
     theta_pre_raw = make_qkv_reference(state, args.taco, subset_filter=consensus_filter)
     consensus_sharding = sharding.fsdp_sharding(theta_pre_raw, mesh, log=False)
     theta_pre = jax.device_put(theta_pre_raw, consensus_sharding)
-    z = jax.device_put(jax.tree.map(jnp.copy, theta_pre_raw), consensus_sharding)
-    u = jax.device_put(jax.tree.map(jnp.zeros_like, theta_pre_raw), consensus_sharding)
+    # Allocate z/u already sharded (out_shardings under jit) — a plain jnp.copy/zeros_like
+    # materializes each full leaf on one device first, which OOMs with penalty_group=all.
+    _init_zu = jax.jit(
+        lambda t: (jax.tree.map(jnp.copy, t), jax.tree.map(jnp.zeros_like, t)),
+        out_shardings=(consensus_sharding, consensus_sharding),
+    )
+    z, u = _init_zu(theta_pre)
     # Adaptive ρ (Boyd residual balancing): ρ becomes a runtime scalar passed as a TRACED arg so
     # updates don't retrace. Needs a moving consensus (else Δz≡0 → degenerate).
     if is_taco and args.taco.adaptive_rho > 0 and args.taco.consensus_period <= 0:
@@ -735,7 +741,9 @@ def main(args: CliArgs):
             if is_taco and args.taco.consensus_period > 0 and (step + 1) % args.taco.consensus_period == 0:
                 z = consensus_fn(state, theta_pre)
             # dual update: u ← u + ρ(θ − z) every dual_period steps (uses the current z).
-            if is_taco and (step + 1) % args.taco.dual_period == 0:
+            # dual_period=0 disables the dual entirely: u ≡ 0, so with consensus_period=0
+            # the penalty is pure L2-SP  ρ/2·‖θ − θ_pre‖²  (no integrator windup).
+            if is_taco and args.taco.dual_period > 0 and (step + 1) % args.taco.dual_period == 0:
                 u, drift, dual_norm, dual_max = dual_fn(state, u, z, rho)
                 # adaptive ρ (Boyd residual balancing): r=‖θ−z‖ (=drift), s=ρ·‖Δz‖ over the dual window.
                 if args.taco.adaptive_rho > 0:
