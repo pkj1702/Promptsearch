@@ -12,10 +12,10 @@ Runs on CPU (params restored as numpy), so it needs no GPU.
 
 Usage:
     uv run python scripts/merge_checkpoints_linear.py \
-        --sft        /data/.../pi05_bc_holdout8_seed7_lr1e-5_10k/9999 \
-        --pretrained /data/.../pi05_bc_pretrain_32of40_seed7_lr1e-5/15000 \
+        --sft        /data/aayushi/checkpoints/pi05_libero_taco/pi05_bc_holdout8_seed7_lr1e-5_10k/9999 \
+        --pretrained /data/aayushi/checkpoints/pi05_libero_taco/pi05_bc_pretrain_32of40_seed7_lr1e-5/15000 \
         --alpha 0.5 \
-        --out        /data/.../pi05_soup_bc9999_pre15k_a0.5
+        --out        /data/aayushi/checkpoints/pi05_libero_taco/pi05_soup_bc9999_pre15k_a0.5
 
 Then serve/eval with scripts/eval_pi05_libero40.sh using the same --policy.config the
 source runs used (pi05_libero_taco).

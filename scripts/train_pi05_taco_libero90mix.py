@@ -113,6 +113,15 @@ DEFAULT_FINETUNE_TASKS = (
     "put both the alphabet soup and the cream cheese box in the basket",
 )
 
+# One task held out from EACH pretrain suite (9 of 10 per suite → 27 pretrain tasks).
+# These are dropped from the pretrain mixture only; they are NOT added to finetune.
+# Exact strings verified against physical-intelligence/libero meta/tasks.jsonl.
+PRETRAIN_HOLDOUT_TASKS = (
+    "put the bowl on the plate",                                           # LIBERO-goal    (task_index 10)
+    "pick up the alphabet soup and place it in the basket",                # LIBERO-object  (task_index 24)
+    "pick up the black bowl from table center and place it on the plate",  # LIBERO-spatial (task_index 38)
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class CliArgs:
@@ -134,6 +143,9 @@ class CliArgs:
 
     # Finetune task strings (must match meta/tasks.jsonl of the LIBERO-40 dataset).
     finetune_tasks: tuple[str, ...] = DEFAULT_FINETUNE_TASKS
+
+    # Tasks held out from the pretrain mixture (1 per goal/object/spatial suite → 27).
+    pretrain_holdout_tasks: tuple[str, ...] = PRETRAIN_HOLDOUT_TASKS
 
     # Cap frames for norm_stats mode (None = full pass over the mixture).
     max_frames: int | None = None
@@ -231,18 +243,31 @@ def _make_lerobot_dataset(
     return dataset
 
 
-def pretrain_task_strings() -> tuple[str, ...]:
-    """LIBERO-40 task strings for the goal/object/spatial suites (ids 10..39)."""
+def pretrain_task_strings(holdout: tuple[str, ...] = PRETRAIN_HOLDOUT_TASKS) -> tuple[str, ...]:
+    """LIBERO-40 task strings for the goal/object/spatial suites (ids 10..39), MINUS the
+    `holdout` tasks (1 per suite → 27 pretrain tasks). Raises if a holdout string is not
+    present in those suites (guards against typos vs meta/tasks.jsonl)."""
     ids = sorted(i for s in PRETRAIN_SUITES for i in _LIBERO_SUITE_RANGES[s])
-    return task_strings_for_ids(LIBERO40_REPO_ID, ids)
+    all_strings = task_strings_for_ids(LIBERO40_REPO_ID, ids)
+    holdout_set = set(holdout)
+    missing = holdout_set - set(all_strings)
+    if missing:
+        raise ValueError(f"pretrain holdout task(s) not in goal/object/spatial suites: {sorted(missing)}")
+    return tuple(s for s in all_strings if s not in holdout_set)
 
 
 def build_raw_dataset(args: CliArgs, data_config: _config.DataConfig, action_horizon: int) -> _data_loader.Dataset:
-    """The un-normalized dataset for the current mode: LIBERO-30 + LIBERO-90 concat for
-    pretrain/norm_stats, the 3 finetune tasks of LIBERO-40 for the finetune modes."""
+    """The un-normalized dataset for the current mode: LIBERO-27 (goal/object/spatial minus
+    1 held-out task each) + LIBERO-90 concat for pretrain/norm_stats, the 3 finetune tasks of
+    LIBERO-40 for the finetune modes."""
     if args.mode in ("pretrain", "norm_stats"):
+        keep = pretrain_task_strings(args.pretrain_holdout_tasks)
+        logging.info(
+            f"[pretrain] {len(keep)} goal/object/spatial tasks (held out {len(args.pretrain_holdout_tasks)}: "
+            f"{list(args.pretrain_holdout_tasks)})"
+        )
         ds40 = _make_lerobot_dataset(
-            LIBERO40_REPO_ID, None, action_horizon, data_config, pretrain_task_strings()
+            LIBERO40_REPO_ID, None, action_horizon, data_config, keep
         )
         ds90 = _make_lerobot_dataset(
             args.libero90_repo_id,
@@ -252,7 +277,7 @@ def build_raw_dataset(args: CliArgs, data_config: _config.DataConfig, action_hor
             None,
         )
         logging.info(
-            f"[pretrain mixture] LIBERO-30={len(ds40)} frames + LIBERO-90={len(ds90)} frames "
+            f"[pretrain mixture] LIBERO-27={len(ds40)} frames + LIBERO-90={len(ds90)} frames "
             f"= {len(ds40) + len(ds90)} (natural proportions)"
         )
         return torch.utils.data.ConcatDataset([ds40, ds90])

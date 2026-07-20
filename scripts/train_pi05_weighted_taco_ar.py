@@ -89,7 +89,7 @@ class WTacoArgs:
     # action_expert, action_proj, action_full, llm_full, attn, mlp, norm, all.
     # NOTE: large subsets (e.g. "all", "language") make Ω + z + u + θ_pre full-size
     # pytrees → much higher memory; may OOM.
-    subset: str = "qkv"
+    subset: str = "all"
     dual_period: int = 1
     # β scales the new-task importance Ω_new relative to the old-task importance Ω_old.
     beta: float = 1.0
@@ -97,7 +97,7 @@ class WTacoArgs:
     # Number of minibatches used to estimate each diagonal-Fisher Ω = E[grad²].
     fisher_batches: int = 50
     # Recompute Ω_new on the live model every this many steps (0 = compute once at start).
-    fisher_refresh: int = 1000
+    fisher_refresh: int = 0
     # Keep the penalty off for the first warmup_steps (let the model adapt first).
     warmup_steps: int = 0
     # Optional separate frozen θ_pre reference (default: the --pretrained-path init weights).

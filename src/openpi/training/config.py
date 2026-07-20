@@ -982,13 +982,59 @@ _CONFIGS = [
         batch_size=16,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=1_000,
-            peak_lr=5e-5,
+            peak_lr=2.5e-5,
             decay_steps=30_000,
-            decay_lr=5e-5,
+            decay_lr=2.5e-6,
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         num_train_steps=30_000,
+        ema_decay=None,
+    ),
+    # LoRA finetune of the libero90mix pretrain checkpoint on the 3 new LIBERO-10 tasks:
+    # the parameter-efficient baseline alongside BC / TACO / weighted-TACO.
+    # Driver: scripts/train_pi05_lora_bc_libero90mix.py.
+    #
+    # Model + freeze_filter come from pi05_libero_low_mem_finetune (only LoRA adapters
+    # train). The data side is libero90mix, so norm stats are the PRETRAIN-ONLY stats:
+    # asset_id "libero90mix" was computed over the 117-task pretrain mixture (LIBERO-27 +
+    # LIBERO-90) and contains NO frames from the 3 finetune tasks. The explicit
+    # assets_dir is required because assets_dirs would otherwise resolve to
+    # ./assets/<this config name>; asset_id must stay "libero90mix" because serving reads
+    # checkpoint/assets/<asset_id> using THIS config.
+    TrainConfig(
+        name="pi05_libero90mix_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id="physical-intelligence/libero",
+            assets=AssetsConfig(assets_dir="./assets/pi05_libero90mix_taco", asset_id="libero90mix"),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        batch_size=16,
+        # Same schedule as pi05_libero90mix_taco so LoRA is comparable to the BC/TACO runs.
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=2.5e-5,
+            decay_steps=30_000,
+            decay_lr=2.5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
         ema_decay=None,
     ),
     #

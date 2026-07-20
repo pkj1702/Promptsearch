@@ -29,10 +29,10 @@ Usage:
 
     # L2-QKV finetune on the held-out 8 (anchor = θ_pre = the stage-1 ckpt)
     uv run python scripts/train_pi05_l2qkv.py --mode l2_finetune \
-        --exp-name pi05_l2qkv_holdout8_seed7_lr1e-5_lam0_02 \
+        --exp-name pi05_l2qall_task3_seed7_lr1e-5_lam0_02 \
         --pretrained-path ./checkpoints/pi05_libero_taco/pi05_bc_pretrain_32of40_seed7_lr1e-5/15000/params \
         --split-seed 7 --num-train-steps 10000 --lr 1e-5 \
-        --l2.lam 0.02
+        --l2.lam 0.02 --l2.penalty_group all --finetune_task_ids 3
 
     # anchor on pi0.5 base instead of the stage-1 ckpt
     uv run python scripts/train_pi05_l2qkv.py --mode l2_finetune ... \

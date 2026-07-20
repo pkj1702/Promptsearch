@@ -8,9 +8,9 @@ train_state is always excluded (resume-only, ~60% of size).
 Usage:
     hf auth login            # with YOUR write token first
     uv run python scripts/upload_to_hf.py \
-        --expect-user <your_hf_username> \
-        --model-repo  <your_hf_username>/pi05-libero-taco-checkpoints \
-        --dataset-repo <your_hf_username>/pi05-libero-taco-eval \
+        --expect-user aayushis196\
+        --model-repo  aayushis196/pi05-libero-taco-checkpoints \
+        --dataset-repo aayushis196/pi05-libero-taco-eval \
         --dry-run                       # inspect the plan, then drop --dry-run
 """
 
@@ -20,7 +20,7 @@ import argparse
 import pathlib
 import sys
 
-from huggingface_hub import HfApi
+from huggingface_hub import CommitOperationAdd, HfApi
 
 CKPT_BASE = pathlib.Path("/data/aayushi/checkpoints/pi05_libero_taco")
 EVAL_DIR = pathlib.Path("/data/aayushi/libero_eval")
@@ -89,10 +89,15 @@ def main():
     except Exception:  # noqa: BLE001
         existing = set()
 
+    extra_ops = []  # metadata files batched into ONE commit (HF caps commits at 128/hour)
     for name, base in plan:
         rel = base.relative_to(CKPT_BASE)  # <run>/<step>
         if any(f.startswith(f"{rel}/params/") for f in existing):
             print(f"\n>>> {rel}: params already in repo — skipping folder")
+        elif not (base / "params").is_dir():
+            # run was deleted/moved after the plan was built (shared box, active cleanup)
+            print(f"\n>>> {rel}: gone since plan was built — skipping")
+            continue
         else:
             print(f"\n>>> uploading {rel} ...")
             api.upload_folder(
@@ -106,10 +111,13 @@ def main():
         extras += sorted((CKPT_BASE / name).glob("*.png"))  # loss curves, drift, dual/penalty diagnostics
         for fp in extras:
             if fp.exists() and f"{name}/{fp.name}" not in existing:
-                print(f"    + {name}/{fp.name}")
-                api.upload_file(path_or_fileobj=str(fp), path_in_repo=f"{name}/{fp.name}",
-                                repo_id=args.model_repo, repo_type="model",
-                                commit_message=f"add {name}/{fp.name}")
+                print(f"    + {name}/{fp.name} (queued)")
+                extra_ops.append(CommitOperationAdd(path_in_repo=f"{name}/{fp.name}",
+                                                    path_or_fileobj=str(fp)))
+    if extra_ops:
+        print(f"\n>>> committing {len(extra_ops)} metadata files in one commit ...")
+        api.create_commit(repo_id=args.model_repo, repo_type="model", operations=extra_ops,
+                          commit_message="add run metadata (hparams, metrics, plots)")
 
     # libero_eval (dataset repo): skip entirely if nothing is new; else one upload_folder
     # (which server-dedups the already-present files, so nothing is re-transferred).

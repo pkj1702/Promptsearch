@@ -375,14 +375,20 @@ def compute_penalty_components(params: Any, u: Any, z: Any, rho: float, qk_only:
     return jnp.asarray(linear, dtype=jnp.float32), jnp.asarray(quad, dtype=jnp.float32)
 
 
-def compute_dual_stats(u: Any) -> dict[str, float]:
-    """Compute summary statistics of the dual variable u."""
-    u_flat = jnp.concatenate([leaf.reshape(-1) for leaf in jax.tree.leaves(u)])
+def compute_dual_stats(u: Any) -> dict[str, jnp.ndarray]:
+    """Summary stats of the dual variable u via per-leaf reductions (no giant concat, so it
+    scales to penalty_group='all' where u spans all ~3.35B params)."""
+    leaves = jax.tree.leaves(u)
+    n = float(sum(leaf.size for leaf in leaves))  # float: param counts can exceed int32 (all=3.35B)
+    total = sum(jnp.sum(leaf) for leaf in leaves)
+    total_sq = sum(jnp.sum(leaf ** 2) for leaf in leaves)
+    mean = total / n
+    var = jnp.maximum(total_sq / n - mean ** 2, 0.0)
     return {
-        "u_mean": float(jnp.mean(u_flat)),
-        "u_std": float(jnp.std(u_flat)),
-        "u_min": float(jnp.min(u_flat)),
-        "u_max": float(jnp.max(u_flat)),
+        "u_mean": mean,
+        "u_std": jnp.sqrt(var),
+        "u_min": jnp.min(jnp.stack([jnp.min(leaf) for leaf in leaves])),
+        "u_max": jnp.max(jnp.stack([jnp.max(leaf) for leaf in leaves])),
     }
 
 
@@ -765,7 +771,9 @@ def main(args: CliArgs):
             metrics_log = {"step": int(step), **reduced}
             metrics_file.write(json.dumps(metrics_log) + "\n")
             metrics_file.flush()
-            if is_taco:
+            # Dual-variable histogram only when wandb is on AND u is small — the flatten/transfer
+            # of all of u OOMs at large penalty groups (e.g. penalty_group='all' ~3.35B).
+            if is_taco and config.wandb_enabled and sum(leaf.size for leaf in jax.tree.leaves(u)) <= 50_000_000:
                 u_flat = jax.device_get(jnp.concatenate([leaf.reshape(-1) for leaf in jax.tree.leaves(u)]))
                 wandb.log({**reduced, "dual_hist": wandb.Histogram(np.asarray(u_flat))}, step=step)
             else:
