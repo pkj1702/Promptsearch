@@ -79,6 +79,9 @@ class CliArgs:
     num_workers: int | None = None
     fsdp_devices: int | None = None
     save_interval: int | None = None
+    # Retain every checkpoint with step % keep_period == 0 (orbax keeps only the
+    # newest otherwise). Set alongside --save-interval, e.g. 500/500.
+    keep_period: int | None = None
     log_interval: int | None = None
     checkpoint_base_dir: str | None = None
     overwrite: bool = False
@@ -111,6 +114,7 @@ def build_config(args: CliArgs) -> _config.TrainConfig:
         "num_workers",
         "fsdp_devices",
         "save_interval",
+        "keep_period",
         "log_interval",
         "checkpoint_base_dir",
     ):

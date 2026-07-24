@@ -33,11 +33,12 @@ export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/data/aayushi/openpi-cache}"
 export TMPDIR="${TMPDIR:-/data/aayushi/tmp}"
 export JAX_COMPILATION_CACHE_DIR="${JAX_COMPILATION_CACHE_DIR:-/data/aayushi/jax-cache}"
 
-PORT="${PORT:-8031}"
+PORT="${PORT:-8041}"
 TRIALS="${TRIALS:-20}"
-GPU="${GPU:-7}"
+GPU="${GPU:-5}"
 SEED="${SEED:-7}"
-CONFIG="${CONFIG:-pi05_libero90mix_taco}"
+CONFIG_ENV="${CONFIG:-}"                       # non-empty iff the user set CONFIG explicitly
+CONFIG="${CONFIG:-pi05_libero90mix_taco}"      # fallback when auto-detection doesn't apply
 EVAL_SET="${EVAL_SET:-all}"          # all (120) | pretrain (117) | finetune (3)
 EVAL_ROOT="${OUT_ROOT:-/data/aayushi/libero_eval}"
 LOGDIR=/data/aayushi/train_logs
@@ -49,13 +50,17 @@ if [[ $# -gt 0 ]]; then
   CKPTS=("$@")
 else
   CKPTS=(
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_soup_items-into-basket500_pre10k_a0.9
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_soup_pot500_pre10k_a0.9
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_soup_mugs1000_pre10k_a0.8
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_soup_items-into-basket500_pre10k_a0.5
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_soup_mugs1000_pre10k_a0.5
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_soup_pot500_pre10k_a0.5
-    
+    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_mugs_lr_1e-5_iter_20000/5000
+    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_items-into-basket_lr_1e-5_iter_20000/5000
+    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_pot-on-stove_lr_1e-5_iter_20000/5000
+    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_items-into-basket_lr_1e-5_iter_20000/10000
+    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_pot-on-stove_lr_1e-5_iter_20000/10000 
+    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_mugs_lr1e-5_10000/9999
+    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_mugs_lr1e-5_10000/5000
+    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_items-into-basket_10000/9999
+    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_items-into-basket_lr1e-5_10000/5000
+    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_pot-on-stove_lr1e-5_10000/9999
+    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_pot-on-stove_lr1e-5_10000/5000
   )
 fi
 
@@ -71,10 +76,15 @@ for CK in "${CKPTS[@]}"; do
   NAME=$(basename "$CK")
   # resolve the dir that actually contains params/: root, else the highest numeric step subdir
   if [[ -d "$CK/params" ]]; then
-    SERVE_DIR="$CK"; STEP="root"
+    SERVE_DIR="$CK"; STEP="root"; EXP_DIR="$CK"
+    # entry IS a step dir (numeric basename): label by "<experiment>_step<N>", otherwise
+    # every "<exp>/5000" entry collapses to the same label and overwrites the others.
+    if [[ "$NAME" =~ ^[0-9]+$ ]]; then
+      STEP="$NAME"; EXP_DIR=$(dirname "$CK"); NAME=$(basename "$EXP_DIR")
+    fi
   else
     STEP=$(ls "$CK" 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1)
-    SERVE_DIR="$CK/$STEP"
+    SERVE_DIR="$CK/$STEP"; EXP_DIR="$CK"
   fi
   if [[ -z "${STEP:-}" || ! -d "$SERVE_DIR/params" ]]; then
     echo "  SKIP $NAME — no params/ found"
@@ -82,11 +92,22 @@ for CK in "${CKPTS[@]}"; do
   fi
   LABEL="$NAME$([[ "$STEP" != "root" ]] && echo "_step${STEP}")_l90mix${EVAL_SET}"
 
+  # Per-entry policy config: the dir ABOVE the experiment is the train-config name
+  # (e.g. pi05_libero90mix_lora ckpts MUST be served with the LoRA config — different
+  # architecture). An explicit CONFIG env var overrides this for every entry.
+  CK_CONFIG="$CONFIG"
+  if [[ -z "$CONFIG_ENV" ]]; then
+    PARENT=$(basename "$(dirname "$EXP_DIR")")
+    case "$PARENT" in
+      pi05_libero90mix_*) CK_CONFIG="$PARENT" ;;
+    esac
+  fi
+
   echo
-  echo "==== [$(date '+%F %T')] EVAL $NAME (step=$STEP) -> $SERVE_DIR ===="
+  echo "==== [$(date '+%F %T')] EVAL $NAME (step=$STEP, config=$CK_CONFIG) -> $SERVE_DIR ===="
   EVAL_SET="$EVAL_SET" OUT_ROOT="$EVAL_ROOT" GPU="$GPU" PORT="$PORT" TRIALS="$TRIALS" \
     SEED="$SEED" LABEL="$LABEL" \
-    ./scripts/eval_pi05_libero90mix.sh "$CONFIG" "$SERVE_DIR" > "$LOGDIR/${LABEL}_eval.log" 2>&1
+    ./scripts/eval_pi05_libero90mix.sh "$CK_CONFIG" "$SERVE_DIR" > "$LOGDIR/${LABEL}_eval.log" 2>&1
   if [[ $? -ne 0 ]]; then
     echo "  EVAL FAILED ($NAME) — see $LOGDIR/${LABEL}_eval.log"
     printf "%s\t%s\tEVAL_FAILED\t\t\n" "$NAME" "$STEP" >> "$RESULTS"; continue

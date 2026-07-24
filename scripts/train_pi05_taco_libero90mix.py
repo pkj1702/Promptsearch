@@ -159,6 +159,9 @@ class CliArgs:
     num_workers: int | None = None
     fsdp_devices: int | None = None
     save_interval: int | None = None
+    # Retain every checkpoint with step % keep_period == 0 (orbax keeps only the
+    # newest otherwise). Set alongside --save-interval, e.g. 500/500.
+    keep_period: int | None = None
     log_interval: int | None = None
     overwrite: bool = False
     resume: bool = False
@@ -373,7 +376,7 @@ def build_config(args: CliArgs) -> _config.TrainConfig:
     if args.trainable_group:
         updates["freeze_filter"] = _group_freeze_filter(args.trainable_group)
     for field_name in ("num_train_steps", "batch_size", "seed", "num_workers", "fsdp_devices",
-                       "save_interval", "log_interval", "checkpoint_base_dir"):
+                       "save_interval", "keep_period", "log_interval", "checkpoint_base_dir"):
         v = getattr(args, field_name)
         if v is not None:
             updates[field_name] = v
