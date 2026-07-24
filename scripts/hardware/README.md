@@ -8,7 +8,7 @@ Work splits across two machines and three environments:
 
 | | machine | env | scripts |
 |---|---|---|---|
-| collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh` |
+| collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh`, `replay_actions.py` |
 | convert | GPU box | `openpi/.venv` (py3.11, uv) | `convert_hw_to_lerobot.py`, `inspect_dataset.py` |
 | train | GPU box | `openpi/.venv` | `scripts/compute_norm_stats.py`, the TACO drivers |
 
@@ -28,7 +28,7 @@ source ~/xArm_ws/install/setup.bash
 # --system-site-packages so rclpy / cv_bridge / xarm_msgs from the overlay are visible
 python3.10 -m venv --system-site-packages ~/venvs/icon_collect
 source ~/venvs/icon_collect/bin/activate
-pip install numpy opencv-python
+pip install numpy opencv-python scipy   # scipy is only needed by replay_actions.py
 ```
 
 Copy this directory to the robot PC (it has no openpi dependency):
@@ -146,10 +146,35 @@ was composed in the wrong frame — invisible in the loss curve, fatal on hardwa
 
 Then, before collecting the remaining ~397 demos, do the three throwaway-demo gate:
 
-1. Record 3 demos → convert → render → confirm frames, prompt and motion line up.
-2. **Replay a converted episode's actions on the arm open-loop, with no policy.**
-   This is the one test that proves the action space round-trips.
-3. Overfit a single episode to ~0 loss.
+**1. Record 3 demos → convert → render** → confirm frames, prompt and motion line up.
+
+**2. Replay a converted episode's actions on the arm, open loop, with no policy.**
+This is the one test that proves the action space round-trips. Two stages:
+
+```bash
+# on the GPU box -- no robot involved
+uv run scripts/hardware/inspect_dataset.py --episode 0 --export ep0.npz
+uv run scripts/hardware/replay_actions.py --episode-npz ep0.npz     # dry run
+
+# rsync ep0.npz to the robot PC, then, arm powered and e-stop in hand:
+python replay_actions.py --episode-npz ep0.npz --execute
+```
+
+The dry run integrates the actions and checks they reproduce the recorded
+trajectory, bounds-checks every waypoint against `--workspace-min/--workspace-max`,
+and rejects per-step motions above `--max-step-mm` / `--max-step-rad`. It exits
+non-zero and refuses to go further if any of that fails, so the `--execute` stage
+only ever sees a trajectory that already passed. `rclpy` is imported lazily, so
+the dry run works anywhere.
+
+With `--execute` the arm first moves to the episode's start pose, then follows the
+waypoints via `MoveCartesian` on `/xarm/set_position` — both moves gated behind a
+typed `yes`. Note the start pose may be far from where the arm currently is.
+Afterwards it reports tracking error vs commanded; large error there is a
+controller issue (speed/acc/reachability), not an action-space issue — the action
+space is what the dry-run check validates.
+
+**3. Overfit a single episode to ~0 loss.**
 
 ## 5. Train
 
@@ -177,3 +202,9 @@ Not fixed here, since this pipeline does not depend on them:
   `camera_wrist`, while this dataset is `camera_top` + `camera_wrist`. It cannot be
   reused as-is to serve a policy trained on this data — the eval node needs its own
   topic list.
+- `openpi_executor.py` and `delta_openpi_executor.py` are both **joint-space**
+  (`MoveJoint` on `/xarm/set_servo_angle`, 8-D actions), and carry debugging kludges
+  for the pi05_droid joint convention (`delta_joints[5] = -delta_joints[5]`,
+  `actions = actions[:5]`). Neither can execute this dataset's EE-pose actions;
+  `replay_actions.py` uses `MoveCartesian` on `/xarm/set_position` instead, matching
+  `xarm_sdk_helper.move_eef_pose`. A live serving executor will need the same.

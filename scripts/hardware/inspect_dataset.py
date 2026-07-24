@@ -34,6 +34,9 @@ class Args:
     episode: int = 0
     out: pathlib.Path = pathlib.Path("episode.mp4")
     fps: int = 10
+    export: pathlib.Path | None = None
+    """Also write a small npz (start state + actions + prompt) for replay_actions.py
+    to execute on the robot PC. rsync it over; it carries no images."""
 
 
 def to_hwc_uint8(image) -> np.ndarray:
@@ -89,6 +92,19 @@ def main(args: Args) -> None:
         f"min {states[:, 6].min():.1f}  max {states[:, 6].max():.1f}  "
         f"unique {len(np.unique(np.round(states[:, 6])))}"
     )
+
+    if args.export is not None:
+        np.savez(
+            args.export,
+            state0=states[0],
+            states=states,
+            actions=actions[:-1],  # the last frame's action has no successor to verify against
+            instruction=task,
+            fps=args.fps,
+            repo_name=args.repo_name,
+            episode=args.episode,
+        )
+        print(f"\nwrote {args.export} for replay_actions.py")
 
     # --- check 2: render ----------------------------------------------------
     base = to_hwc_uint8(frames[0]["image"])
