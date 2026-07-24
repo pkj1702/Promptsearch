@@ -1,0 +1,179 @@
+# ICON xArm hardware data collection for pi0.5
+
+Real-robot counterpart of the LIBERO-90-mix continual-learning experiments: collect
+demonstrations on the xArm, train pi0.5 on a pretrain split, then weighted-TACO
+finetune on a held-out split.
+
+Work splits across two machines and three environments:
+
+| | machine | env | scripts |
+|---|---|---|---|
+| collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh` |
+| convert | GPU box | `openpi/.venv` (py3.11, uv) | `convert_hw_to_lerobot.py`, `inspect_dataset.py` |
+| train | GPU box | `openpi/.venv` | `scripts/compute_norm_stats.py`, the TACO drivers |
+
+The Co-Diff venv is not used anywhere in this pipeline.
+
+---
+
+## 0. One-time setup on the robot PC
+
+The workspace itself comes from [`ICON_Arm/BOOTSTRAP.md`](https://github.com/labicon/ICON_Arm)
+(ROS 2 Humble, `xarm_ros2`, RealSense, SpaceMouse). On top of that:
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/xArm_ws/install/setup.bash
+
+# --system-site-packages so rclpy / cv_bridge / xarm_msgs from the overlay are visible
+python3.10 -m venv --system-site-packages ~/venvs/icon_collect
+source ~/venvs/icon_collect/bin/activate
+pip install numpy opencv-python
+```
+
+Copy this directory to the robot PC (it has no openpi dependency):
+
+```bash
+rsync -av <gpu-box>:/home/nvidia/aayushi/openpi/scripts/hardware/ ~/icon_collect_scripts/
+```
+
+Then bring up the arm and both cameras:
+
+```bash
+ros2 launch icon_arm xarm.launch.py
+ros2 launch icon_arm camera.launch.py select_cameras:=top,wrist
+ros2 run spacenav spacenav_node
+ros2 run icon_arm xarm_teleop_node
+```
+
+## 1. Define the tasks
+
+**Edit [`tasks.py`](tasks.py) before collecting anything.** The instructions currently
+in it are placeholders inferred from a workspace photo.
+
+The `instruction` string is the split key: it is the pi0.5 prompt, the LeRobot `task`
+field, and what `task_names_keep` filters on at train time. Once collection starts,
+changing one silently splits a task in two. After editing, sync the copies in
+`src/openpi/training/config.py`:
+
+```bash
+python scripts/hardware/tasks.py --split pretrain --instructions-only
+python scripts/hardware/tasks.py --split finetune --instructions-only
+```
+
+## 2. Collect
+
+```bash
+export ICON_RAW_ROOT=~/icon_arm_data/raw
+export ICON_OPERATOR=aayushi          # recorded into each meta.json
+
+./collect.sh pretrain                 # all 6 pretrain tasks, 50 demos each
+./collect.sh finetune                 # 2 finetune tasks, 50 each
+./collect.sh pretrain push_bin_left   # or one task at a time
+```
+
+Per episode: Enter to start, teleoperate, **Ctrl-C to stop**, then `y`/`n` to keep or
+discard. Ids auto-increment and the recorder counts what is already on disk, so
+Ctrl-C out of a session and re-run to resume.
+
+Episodes are auto-rejected if shorter than `--min-frames` (default 20) or if the
+gripper service was unavailable for more than 5% of frames — in that case the gripper
+column would be a held constant, which trains a policy that never opens its hand.
+
+Output layout:
+
+```
+$ICON_RAW_ROOT/<split>/<task>/rollout_000/rollout.npz    # state, joint_angles, timestamps_ns, camera_top, camera_wrist
+                                          meta.json      # instruction, split, cameras, rate, operator, units
+```
+
+Everything is stored **raw, in arm-native units** (xyz mm, rpy rad, gripper ~-10..850,
+640×480 RGB at 20 Hz). Every representation decision happens at conversion time, so
+the raw data stays re-interpretable if a choice turns out wrong.
+
+At 400 demos × ~30 s × 2 cameras this is roughly 60–90 GB. Rsync to the GPU box in
+batches rather than at the end:
+
+```bash
+rsync -av ~/icon_arm_data/raw/ <gpu-box>:/data/aayushi/hardware/raw/
+```
+
+## 3. Convert
+
+On the GPU box:
+
+```bash
+export HF_LEROBOT_HOME=/data/aayushi/hardware/lerobot   # own root; do NOT reuse the libero40/libero90 roots
+uv run scripts/hardware/convert_hw_to_lerobot.py --raw-root /data/aayushi/hardware/raw
+```
+
+Both splits land in **one** LeRobot dataset (`aayushi/icon_arm`), separated at train
+time by `task_names_keep`. That is deliberate: a TACO drift penalty between the
+pretrain and finetune policies is only meaningful if both operate in the same
+normalized action space, which means one shared set of norm stats.
+
+| | layout |
+|---|---|
+| `state` (7,) | `x, y, z` (mm), rotvec (rad), gripper (raw) |
+| `actions` (7,) | `dx, dy, dz` (mm), d-rotvec (rad), gripper at `t+1` (**absolute**) |
+| `image` | `camera_top` → `base_0_rgb`, 224×224 |
+| `wrist_image` | `camera_wrist` → `left_wrist_0_rgb`, 224×224 |
+| fps | 10 (subsampled from 20), so `action_horizon=10` is a 1.0 s chunk |
+
+Notes on the choices:
+
+- **Units stay arm-native.** pi0.5 normalizes per dimension with quantiles, which
+  absorbs any uniform scale, so converting mm→m would change nothing downstream.
+- **Rotations are rotvec, deltas are composed as `R[t+1] @ R[t].T`** (world frame:
+  apply as `R_cmd = dR @ R_cur`). Subtracting Euler angles would inject a ~2π jump at
+  the wrap; quantile norm handles that badly, since a few outliers widen q01/q99 and
+  squash every real action toward zero.
+- **Images are pre-resized with openpi's own `resize_with_pad`**, so 640×480 becomes
+  224×168 centered in a 224×224 frame with black bars. That makes the `ResizeImages`
+  model transform a no-op, so training and inference cannot drift apart.
+- The conventions are written to `icon_arm_meta.json` inside the dataset so the
+  serving node can assert on them instead of assuming.
+
+## 4. Gate before the long run
+
+```bash
+uv run scripts/hardware/inspect_dataset.py --episode 0 --out /tmp/ep0.mp4
+```
+
+Re-integrates the actions and checks they reproduce the state trajectory (must close
+to ~0), and renders the two views side by side. A rotation error here means the delta
+was composed in the wrong frame — invisible in the loss curve, fatal on hardware.
+
+Then, before collecting the remaining ~397 demos, do the three throwaway-demo gate:
+
+1. Record 3 demos → convert → render → confirm frames, prompt and motion line up.
+2. **Replay a converted episode's actions on the arm open-loop, with no policy.**
+   This is the one test that proves the action space round-trips.
+3. Overfit a single episode to ~0 loss.
+
+## 5. Train
+
+```bash
+uv run scripts/compute_norm_stats.py --config-name pi05_icon_arm_pretrain
+uv run scripts/train.py pi05_icon_arm_pretrain --exp-name=icon_pretrain
+```
+
+Norm stats are computed once over the pretrain split and shared with the finetune
+phase through `asset_id="icon_arm"`.
+
+`pi05_icon_arm_taco` is the finetune-phase config (held-out tasks, lower LR); point
+the weighted-TACO driver at it and at the pretrain checkpoint, the same way
+`scripts/train_pi05_weighted_taco_libero90mix.py` does for LIBERO.
+
+## Known issues in the upstream `icon_arm` package
+
+Not fixed here, since this pipeline does not depend on them:
+
+- `record_node.py`'s `ALL_CAMERA_INTRINSICS` holds 1280×720 values (`cx≈644, cy≈368`)
+  while the cameras stream 640×480. Anything using `camera_transforms` or the 3D path
+  on the `feature/camera_recording_initialization` branch is working from wrong
+  intrinsics. pi0.5 uses RGB only, so this recorder does not load calibration at all.
+- `projects/foundation_models/test_node_openpi.py` subscribes to `camera_left` +
+  `camera_wrist`, while this dataset is `camera_top` + `camera_wrist`. It cannot be
+  reused as-is to serve a policy trained on this data — the eval node needs its own
+  topic list.

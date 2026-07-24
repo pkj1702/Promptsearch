@@ -19,6 +19,7 @@ import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
+import openpi.policies.icon_arm_policy as icon_arm_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
 import openpi.shared.nnx_utils as nnx_utils
@@ -368,6 +369,55 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotIconArmDataConfig(DataConfigFactory):
+    """Config for the ICON xArm hardware dataset built by scripts/hardware/.
+
+    One dataset holds both the pretrain and finetune tasks; a phase selects its
+    tasks with ``task_names_keep`` (see ``scripts/hardware/tasks.py``,
+    ``instructions_for_split``). Keeping them in one repo_id means both phases
+    share norm stats, which is what makes a TACO drift penalty between the two
+    policies well-defined.
+    """
+
+    task_name_filter: str | None = None
+    task_names_keep: tuple[str, ...] | None = None
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "image",
+                        "observation/wrist_image": "wrist_image",
+                        "observation/state": "state",
+                        "actions": "actions",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[icon_arm_policy.IconArmInputs(model_type=model_config.model_type)],
+            outputs=[icon_arm_policy.IconArmOutputs()],
+        )
+
+        # No DeltaActions transform: the converter already writes pose actions as
+        # deltas and the gripper as absolute, which is the same convention that
+        # transform would produce.
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=ModelTransformFactory()(model_config),
+            task_name_filter=self.task_name_filter,
+            task_names_keep=self.task_names_keep,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -566,6 +616,23 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+
+
+# ICON xArm task splits. Source of truth is scripts/hardware/tasks.py, which the
+# robot PC imports standalone; these copies keep config.py free of a scripts/ import.
+# Regenerate with: python scripts/hardware/tasks.py --split <split> --instructions-only
+ICON_ARM_PRETRAIN_INSTRUCTIONS = (
+    "pick up the red apple and place it in the black bin",
+    "pick up the red apple and place it on the white cloth",
+    "push the black bin to the left",
+    "lift the corner of the white cloth",
+    "place the red apple on top of the black bin",
+    "move the red apple to the center of the table",
+)
+ICON_ARM_FINETUNE_INSTRUCTIONS = (
+    "wipe the table with the white cloth",
+    "put the white cloth into the black bin",
+)
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -831,6 +898,65 @@ _CONFIGS = [
             peak_lr=5e-5,
             decay_steps=30_000,
             decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        ema_decay=None,
+    ),
+    # --- ICON xArm hardware -------------------------------------------------
+    # Real-robot counterpart of the libero90mix experiments. The dataset is built
+    # by scripts/hardware/convert_hw_to_lerobot.py and holds both splits; the
+    # phase is selected by `task_names_keep`.
+    #
+    # The instruction tuples below are duplicated from scripts/hardware/tasks.py
+    # (which the robot PC needs standalone, without openpi on the path).
+    # Regenerate them with:
+    #   python scripts/hardware/tasks.py --split pretrain --instructions-only
+    #   python scripts/hardware/tasks.py --split finetune --instructions-only
+    #
+    # Norm stats are computed once, over the pretrain split, and shared by both
+    # phases via asset_id "icon_arm":
+    #   uv run scripts/compute_norm_stats.py --config-name pi05_icon_arm_pretrain
+    TrainConfig(
+        name="pi05_icon_arm_pretrain",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotIconArmDataConfig(
+            repo_id="aayushi/icon_arm",
+            assets=AssetsConfig(asset_id="icon_arm"),
+            base_config=DataConfig(prompt_from_task=True),
+            task_names_keep=ICON_ARM_PRETRAIN_INSTRUCTIONS,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        ema_decay=None,
+    ),
+    # Finetune phase on the held-out hardware task(s). The weighted-TACO driver
+    # loads the pretrain checkpoint and supplies its own drift penalty; this entry
+    # provides the model/data/optimizer shape it builds from.
+    TrainConfig(
+        name="pi05_icon_arm_taco",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotIconArmDataConfig(
+            repo_id="aayushi/icon_arm",
+            assets=AssetsConfig(asset_id="icon_arm"),
+            base_config=DataConfig(prompt_from_task=True),
+            task_names_keep=ICON_ARM_FINETUNE_INSTRUCTIONS,
+        ),
+        batch_size=16,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=2.5e-5,
+            decay_steps=30_000,
+            decay_lr=2.5e-6,
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
