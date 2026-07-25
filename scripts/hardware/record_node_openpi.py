@@ -43,6 +43,7 @@ from cv_bridge import CvBridge
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Image
 from xarm_msgs.msg import RobotMsg
 from xarm_msgs.srv import GetFloat32
@@ -323,7 +324,11 @@ def main():
     task_dir = os.path.join(args.out_root, task.split, task.name)
     os.makedirs(task_dir, exist_ok=True)
 
-    rclpy.init()
+    # Default signal handling shuts down the rclpy context at the C level on the
+    # first SIGINT, before the per-episode `except KeyboardInterrupt` below ever
+    # runs -- breaking every episode after the first Ctrl-C. Handle it in Python
+    # only.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = OpenPiRecorder(cameras, args.record_hz)
     try:
         node.get_logger().info(f"task     : {task.name} [{task.split}]")

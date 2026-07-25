@@ -35,7 +35,7 @@ class Task:
 # ---------------------------------------------------------------------------
 TASKS: tuple[Task, ...] = (
     # --- pretrain: the distribution the TACO drift penalty protects ---
-    Task("pick_apple_into_bin", "pick up the red apple and place it in the black bin", PRETRAIN, 50),
+    Task("pick_bird_into_bin", "pick up the red bird and place it in the black bin", PRETRAIN, 50),
     Task("pick_apple_onto_cloth", "pick up the red apple and place it on the white cloth", PRETRAIN, 50),
     Task("push_bin_left", "push the black bin to the left", PRETRAIN, 50),
     Task("lift_cloth_corner", "lift the corner of the white cloth", PRETRAIN, 50),

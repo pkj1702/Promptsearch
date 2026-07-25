@@ -1,6 +1,6 @@
 # ICON xArm hardware data collection for pi0.5
 
-Real-robot counterpart of the LIBERO-90-mix continual-learning experiments: collect
+Real-robot counterpart of the continual-learning experiments: collect
 demonstrations on the xArm, train pi0.5 on a pretrain split, then weighted-TACO
 finetune on a held-out split.
 
@@ -8,7 +8,7 @@ Work splits across two machines and three environments:
 
 | | machine | env | scripts |
 |---|---|---|---|
-| collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh`, `replay_actions.py` |
+| collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh`, `replay_actions.py`, `view_rollout.py` |
 | convert | GPU box | `openpi/.venv` (py3.11, uv) | `convert_hw_to_lerobot.py`, `inspect_dataset.py` |
 | train | GPU box | `openpi/.venv` | `scripts/compute_norm_stats.py`, the TACO drivers |
 
@@ -25,10 +25,19 @@ The workspace itself comes from [`ICON_Arm/BOOTSTRAP.md`](https://github.com/lab
 source /opt/ros/humble/setup.bash
 source ~/xArm_ws/install/setup.bash
 
+# needed once per machine if venv creation fails with "ensurepip is not available"
+sudo apt install python3.10-venv
+
 # --system-site-packages so rclpy / cv_bridge / xarm_msgs from the overlay are visible
-python3.10 -m venv --system-site-packages ~/venvs/icon_collect
-source ~/venvs/icon_collect/bin/activate
-pip install numpy opencv-python scipy   # scipy is only needed by replay_actions.py
+python3.10 -m venv --system-site-packages ~/venvs/pi05_taco
+source ~/venvs/pi05_taco/bin/activate
+
+# numpy MUST stay <2 -- cv_bridge's compiled cv_bridge_boost extension is built
+# against numpy 1.x's C-API; numpy 2.x in this --system-site-packages venv shadows
+# the system's numpy 1.26 and crashes cv_bridge with "AttributeError: _ARRAY_API
+# not found" (segfaults record_node_openpi.py mid-episode). scipy is only needed
+# by replay_actions.py.
+pip install "numpy<2" opencv-python scipy
 ```
 
 Copy this directory to the robot PC (it has no openpi dependency):
@@ -45,6 +54,7 @@ ros2 launch icon_arm camera.launch.py select_cameras:=top,wrist
 ros2 run spacenav spacenav_node
 ros2 run icon_arm xarm_teleop_node
 ```
+press 'h' in xarm_teleop_mode terminal when ready to start collecting data.
 
 ## 1. Define the tasks
 
@@ -135,6 +145,22 @@ Notes on the choices:
   serving node can assert on them instead of assuming.
 
 ## 4. Gate before the long run
+
+On the robot PC, right after recording, a quick side-by-side render of the raw
+rollout catches a miscropped/occluded camera or a bad reset before the trip to
+the GPU box:
+
+```bash
+python scripts/hardware/view_rollout.py $ICON_RAW_ROOT/pretrain/push_bin_left/rollout_000 --out /tmp/rollout_000.mp4
+```
+
+Takes a `rollout_NNN/` dir (or its `rollout.npz` directly), stacks `camera_top` +
+`camera_wrist` side by side, and burns in an elapsed-time + frame-index overlay —
+`--cameras` picks a subset (e.g. `--cameras camera_top` for one view), `--fps`
+overrides the output rate (default: the rollout's own `record_hz`). Pure
+numpy/opencv, no display required, so it works headless over SSH.
+
+Then, on the GPU box, after conversion:
 
 ```bash
 uv run scripts/hardware/inspect_dataset.py --episode 0 --out /tmp/ep0.mp4

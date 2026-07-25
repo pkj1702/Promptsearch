@@ -9,3 +9,6 @@
 /src/openpi/training/__pycache__
 examples/**/.venv
 examples/**/__pycache__
+/scripts/hardware/__pycache__
+src/openpi/__pycache__/
+src/openpi/shared/__pycache__/
