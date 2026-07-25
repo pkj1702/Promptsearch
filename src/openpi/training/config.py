@@ -922,7 +922,7 @@ _CONFIGS = [
         name="pi05_icon_arm_pretrain",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
         data=LeRobotIconArmDataConfig(
-            repo_id="aayushi/icon_arm",
+            repo_id="aayushis196/icon_arm",
             assets=AssetsConfig(asset_id="icon_arm"),
             base_config=DataConfig(prompt_from_task=True),
             task_names_keep=ICON_ARM_PRETRAIN_INSTRUCTIONS,
@@ -946,7 +946,7 @@ _CONFIGS = [
         name="pi05_icon_arm_taco",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
         data=LeRobotIconArmDataConfig(
-            repo_id="aayushi/icon_arm",
+            repo_id="aayushis196/icon_arm",
             assets=AssetsConfig(asset_id="icon_arm"),
             base_config=DataConfig(prompt_from_task=True),
             task_names_keep=ICON_ARM_FINETUNE_INSTRUCTIONS,

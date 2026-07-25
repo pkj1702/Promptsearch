@@ -67,7 +67,7 @@ RESIZE_CHUNK = 32
 class Args:
     raw_root: pathlib.Path
     """Root of the recorder output: <raw_root>/<split>/<task>/rollout_*/rollout.npz"""
-    repo_name: str = "aayushi/icon_arm"
+    repo_name: str = "aayushis196/icon_arm"
     """Output LeRobot dataset id, written under $HF_LEROBOT_HOME."""
     target_fps: int = 10
     """Dataset rate. 10 Hz with action_horizon=10 gives a 1.0 s action chunk,

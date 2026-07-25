@@ -15,7 +15,7 @@ after 400 demos have been collected:
 
 Usage:
 
-    uv run scripts/hardware/inspect_dataset.py --repo-name aayushi/icon_arm --episode 0
+    uv run scripts/hardware/inspect_dataset.py --repo-name aayushis196/icon_arm --episode 0
 """
 
 import dataclasses
@@ -30,7 +30,7 @@ import tyro
 
 @dataclasses.dataclass
 class Args:
-    repo_name: str = "aayushi/icon_arm"
+    repo_name: str = "aayushis196/icon_arm"
     episode: int = 0
     out: pathlib.Path = pathlib.Path("episode.mp4")
     fps: int = 10

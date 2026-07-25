@@ -8,7 +8,7 @@ Work splits across two machines and three environments:
 
 | | machine | env | scripts |
 |---|---|---|---|
-| collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh`, `replay_actions.py`, `view_rollout.py` |
+| collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh`, `replay_actions.py`, `view_rollout.py`, `push_raw_to_hub.py` |
 | convert | GPU box | `openpi/.venv` (py3.11, uv) | `convert_hw_to_lerobot.py`, `inspect_dataset.py` |
 | train | GPU box | `openpi/.venv` | `scripts/compute_norm_stats.py`, the TACO drivers |
 
@@ -37,14 +37,11 @@ source ~/venvs/pi05_taco/bin/activate
 # the system's numpy 1.26 and crashes cv_bridge with "AttributeError: _ARRAY_API
 # not found" (segfaults record_node_openpi.py mid-episode). scipy is only needed
 # by replay_actions.py.
-pip install "numpy<2" opencv-python scipy
+pip install "numpy<2" opencv-python scipy huggingface_hub   # huggingface_hub is only needed by push_raw_to_hub.py
 ```
 
 Copy this directory to the robot PC (it has no openpi dependency):
 
-```bash
-rsync -av <gpu-box>:/home/nvidia/aayushi/openpi/scripts/hardware/ ~/icon_collect_scripts/
-```
 
 Then bring up the arm and both cameras:
 
@@ -101,23 +98,33 @@ Everything is stored **raw, in arm-native units** (xyz mm, rpy rad, gripper ~-10
 640×480 RGB at 20 Hz). Every representation decision happens at conversion time, so
 the raw data stays re-interpretable if a choice turns out wrong.
 
-At 400 demos × ~30 s × 2 cameras this is roughly 60–90 GB. Rsync to the GPU box in
-batches rather than at the end:
+At 400 demos × ~30 s × 2 cameras this is roughly 60–90 GB. Push to Hugging Face Hub
+in batches rather than at the end — this replaces rsyncing directly to the GPU box,
+so the two machines don't need direct network access to each other, only both
+needing HF access:
 
 ```bash
-rsync -av ~/icon_arm_data/raw/ <gpu-box>:/data/aayushi/hardware/raw/
+uv run huggingface-cli login          # once, with YOUR write token
+python scripts/hardware/push_raw_to_hub.py --expect-user aayushis196
 ```
+
+Raw recordings land in their own dataset repo (`aayushis196/icon_arm-raw`), separate
+from the converted `aayushis196/icon_arm` dataset below. Safe to re-run after every
+session: already-uploaded rollouts are skipped, so only new ones transfer.
+`--dry-run` first to preview without uploading.
 
 ## 3. Convert
 
-On the GPU box:
+On the GPU box, pull the raw recordings back down from the Hub, then convert:
 
 ```bash
+uv run huggingface-cli download aayushis196/icon_arm-raw --repo-type dataset --local-dir /data/aayushi/hardware/raw
+
 export HF_LEROBOT_HOME=/data/aayushi/hardware/lerobot   # own root; do NOT reuse the libero40/libero90 roots
 uv run scripts/hardware/convert_hw_to_lerobot.py --raw-root /data/aayushi/hardware/raw
 ```
 
-Both splits land in **one** LeRobot dataset (`aayushi/icon_arm`), separated at train
+Both splits land in **one** LeRobot dataset (`aayushis196/icon_arm`), separated at train
 time by `task_names_keep`. That is deliberate: a TACO drift penalty between the
 pretrain and finetune policies is only meaningful if both operate in the same
 normalized action space, which means one shared set of norm stats.
