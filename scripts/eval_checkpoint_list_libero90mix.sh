@@ -50,17 +50,9 @@ if [[ $# -gt 0 ]]; then
   CKPTS=("$@")
 else
   CKPTS=(
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_mugs_lr_1e-5_iter_20000/5000
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_items-into-basket_lr_1e-5_iter_20000/5000
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_pot-on-stove_lr_1e-5_iter_20000/5000
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_items-into-basket_lr_1e-5_iter_20000/10000
-    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wtaco_pot-on-stove_lr_1e-5_iter_20000/10000 
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_mugs_lr1e-5_10000/9999
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_mugs_lr1e-5_10000/5000
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_items-into-basket_10000/9999
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_items-into-basket_lr1e-5_10000/5000
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_pot-on-stove_lr1e-5_10000/9999
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_pot-on-stove_lr1e-5_10000/5000
+    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_l2all_mugs_lam0_02/999
+    /data/aayushi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_wl2all_mugs_lam0_02_iter-1000/999
+    
   )
 fi
 

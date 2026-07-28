@@ -622,7 +622,7 @@ class TrainConfig:
 # robot PC imports standalone; these copies keep config.py free of a scripts/ import.
 # Regenerate with: python scripts/hardware/tasks.py --split <split> --instructions-only
 ICON_ARM_PRETRAIN_INSTRUCTIONS = (
-    "pick up the red apple and place it in the black bin",
+    "pick up the red bird and place it in the black bin",
     "pick up the red apple and place it on the white cloth",
     "push the black bin to the left",
     "lift the corner of the white cloth",
@@ -916,14 +916,16 @@ _CONFIGS = [
     #   python scripts/hardware/tasks.py --split finetune --instructions-only
     #
     # Norm stats are computed once, over the pretrain split, and shared by both
-    # phases via asset_id "icon_arm":
+    # phases: both configs use the same repo_id and leave asset_id defaulting to it.
+    # compute_norm_stats.py writes to assets_dirs/<repo_id> and create_base_config
+    # loads from assets_dirs/<asset_id>; do NOT override asset_id here, or the two
+    # paths diverge and training silently runs with no normalization.
     #   uv run scripts/compute_norm_stats.py --config-name pi05_icon_arm_pretrain
     TrainConfig(
         name="pi05_icon_arm_pretrain",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
         data=LeRobotIconArmDataConfig(
             repo_id="aayushis196/icon_arm",
-            assets=AssetsConfig(asset_id="icon_arm"),
             base_config=DataConfig(prompt_from_task=True),
             task_names_keep=ICON_ARM_PRETRAIN_INSTRUCTIONS,
         ),
@@ -938,6 +940,7 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         num_train_steps=30_000,
         ema_decay=None,
+        wandb_enabled=False,
     ),
     # Finetune phase on the held-out hardware task(s). The weighted-TACO driver
     # loads the pretrain checkpoint and supplies its own drift penalty; this entry
@@ -947,7 +950,6 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
         data=LeRobotIconArmDataConfig(
             repo_id="aayushis196/icon_arm",
-            assets=AssetsConfig(asset_id="icon_arm"),
             base_config=DataConfig(prompt_from_task=True),
             task_names_keep=ICON_ARM_FINETUNE_INSTRUCTIONS,
         ),
@@ -962,6 +964,7 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         num_train_steps=30_000,
         ema_decay=None,
+        wandb_enabled=False,
     ),
     # Base config for simultaneous consensus-ADMM LoRA fine-tuning on LIBERO.
     # The training script (scripts/train_simultaneous_admm.py) instantiates two LoRA banks

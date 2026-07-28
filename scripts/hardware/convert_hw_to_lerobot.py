@@ -78,6 +78,14 @@ class Args:
     robot_type: str = "xarm7"
     overwrite: bool = False
     """Delete an existing dataset at the output path. Off by default."""
+    zero_rotation: bool = False
+    """Force the rotation dims (state rotvec + action rotation delta) to zero.
+    Use for tasks where the wrist orientation is held fixed: the true rotation delta
+    is ~0, so those dims carry only IK/euler-wrap jitter (~1 deg spikes). Quantile
+    norm divides by their ~1e-5 spread and amplifies that jitter into normalized
+    targets of ~2500, which blows up the flow-matching loss (verified on rollout_002
+    and rollout_008 of pick_bird_into_bin). Zeroing makes them a constant the model
+    learns trivially. Leave off for tasks that genuinely rotate the end effector."""
     push_to_hub: bool = False
 
 
@@ -94,25 +102,30 @@ def resize_frames(frames: np.ndarray, size: int) -> np.ndarray:
     return out
 
 
-def build_state_actions(raw_state: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def build_state_actions(raw_state: np.ndarray, *, zero_rotation: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Raw (T, 7) [xyz mm, rpy rad, gripper] -> state (T-1, 7) and actions (T-1, 7).
 
     The final frame is dropped: it has no successor, so no action is defined for it.
+    If ``zero_rotation``, the rotvec state and rotation-delta action dims are set to
+    zero -- see Args.zero_rotation for why.
     """
     xyz = raw_state[:, 0:3]
     rot = Rotation.from_euler("xyz", raw_state[:, 3:6])  # lowercase = extrinsic RPY
     gripper = raw_state[:, 6]
 
-    state = np.concatenate([xyz, rot.as_rotvec(), gripper[:, None]], axis=1)
-
-    d_xyz = xyz[1:] - xyz[:-1]
+    rotvec = rot.as_rotvec()
     d_rot = (rot[1:] * rot[:-1].inv()).as_rotvec()  # world-frame delta
-    actions = np.concatenate([d_xyz, d_rot, gripper[1:, None]], axis=1)
+    if zero_rotation:
+        rotvec = np.zeros_like(rotvec)
+        d_rot = np.zeros_like(d_rot)
+
+    state = np.concatenate([xyz, rotvec, gripper[:, None]], axis=1)
+    actions = np.concatenate([xyz[1:] - xyz[:-1], d_rot, gripper[1:, None]], axis=1)
 
     return state[:-1].astype(np.float32), actions.astype(np.float32)
 
 
-def load_rollout(rollout_dir: pathlib.Path, target_fps: int) -> dict | None:
+def load_rollout(rollout_dir: pathlib.Path, target_fps: int, *, zero_rotation: bool = False) -> dict | None:
     """Load one rollout, subsample to ``target_fps``, and derive state/actions."""
     npz_path = rollout_dir / "rollout.npz"
     meta_path = rollout_dir / "meta.json"
@@ -139,7 +152,7 @@ def load_rollout(rollout_dir: pathlib.Path, target_fps: int) -> dict | None:
     if missing:
         raise ValueError(f"{rollout_dir}: missing camera arrays {missing}; found {list(z)}")
 
-    state, actions = build_state_actions(raw_state)
+    state, actions = build_state_actions(raw_state, zero_rotation=zero_rotation)
     n = len(state)
     images = {feat: np.asarray(z[cam])[::stride][:n] for cam, feat in CAMERA_TO_FEATURE.items()}
     return {"instruction": instruction, "state": state, "actions": actions, "images": images}
@@ -188,7 +201,7 @@ def main(args: Args) -> None:
     skipped: list[str] = []
 
     for task, rollout_dir in rollouts:
-        episode = load_rollout(rollout_dir, args.target_fps)
+        episode = load_rollout(rollout_dir, args.target_fps, zero_rotation=args.zero_rotation)
         if episode is None:
             skipped.append(f"{rollout_dir}: no rollout.npz")
             continue
@@ -231,6 +244,7 @@ def main(args: Args) -> None:
                 "action_layout": ["dx_mm", "dy_mm", "dz_mm", "d_rotvec_x", "d_rotvec_y", "d_rotvec_z", "gripper_raw"],
                 "action_is_delta": [True] * 6 + [False],
                 "rotation_delta_frame": "world (R_cmd = dR @ R_cur)",
+                "zero_rotation": args.zero_rotation,
                 "fps": args.target_fps,
                 "image_resize": f"resize_with_pad to {args.image_size}x{args.image_size}",
                 "cameras": CAMERA_TO_FEATURE,

@@ -10,7 +10,9 @@ Work splits across two machines and three environments:
 |---|---|---|---|
 | collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh`, `replay_actions.py`, `view_rollout.py`, `push_raw_to_hub.py` |
 | convert | GPU box | `openpi/.venv` (py3.11, uv) | `convert_hw_to_lerobot.py`, `inspect_dataset.py` |
-| train | GPU box | `openpi/.venv` | `scripts/compute_norm_stats.py`, the TACO drivers |
+| train | GPU box | `openpi/.venv` | `train_hardware_single.py`, `scripts/compute_norm_stats.py`, the TACO drivers |
+| serve | either GPU box | `openpi/.venv` | `serve_hardware_single.py` |
+| deploy | robot PC | ROS 2 overlay + `openpi-client` | `deploy_node.py` |
 
 The Co-Diff venv is not used anywhere in this pipeline.
 
@@ -222,6 +224,60 @@ phase through `asset_id="icon_arm"`.
 `pi05_icon_arm_taco` is the finetune-phase config (held-out tasks, lower LR); point
 the weighted-TACO driver at it and at the pretrain checkpoint, the same way
 `scripts/train_pi05_weighted_taco_libero90mix.py` does for LIBERO.
+
+### Single-task smoke test
+
+`train_hardware_single.py` finetunes one task from `pi05_base` without waiting for
+the full pretrain set, and writes `hparams.json` + `train_metrics.jsonl` per run:
+
+```bash
+# norm stats for the one task, then train
+uv run scripts/hardware/train_hardware_single.py --mode norm_stats --task pick_bird_into_bin
+uv run scripts/hardware/train_hardware_single.py --mode train --task pick_bird_into_bin \
+  --exp-name icon_single_bird --num-train-steps 5000 --lr 2.5e-5 --batch-size 32
+```
+
+Flags: `--lr` (flat), `--batch-size`, `--num-train-steps`, `--ema-decay` (default
+0.999), `--fsdp-devices`, `--pretrained-path` (finetune from a checkpoint instead
+of base), `--save-interval` / `--keep-period` (default keeps every checkpoint for
+eval), `--overwrite` / `--resume`. It defaults `HF_LEROBOT_HOME=/data/aayushi/hardware/lerobot`.
+
+Judge by arm eval, not the loss curve: flow-matching loss plateaus early and, with
+rotation zeroed, three action dims are constant, so the absolute number is low and
+uninformative. Save every 1k, eval several checkpoints, keep the best by success.
+
+## 6. Test on hardware
+
+Two processes: a policy server on a GPU box (this one or the robot PC's GPU) and a
+ROS 2 client node on the robot PC. The client's `--host` points at whichever GPU
+runs the server, so the model can live on either machine.
+
+```bash
+# GPU box (either one): serve the checkpoint. Loads norm stats from inside the
+# checkpoint, so no dataset is needed here.
+uv run scripts/hardware/serve_hardware_single.py \
+  --checkpoint checkpoints/pi05_icon_arm_single/icon_single_bird/5000 \
+  --task pick_bird_into_bin --port 8000
+
+# robot PC (ROS 2 overlay + `pip install -e packages/openpi-client`), arm powered,
+# cameras up, e-stop in hand:
+python scripts/hardware/deploy_node.py --host <gpu-host> --port 8000 \
+  --task pick_bird_into_bin --replan-steps 5
+```
+
+The client grabs `camera_top` + `camera_wrist` + EE pose + gripper, sends the obs,
+gets a 7-D action chunk, integrates the translation deltas from the current pose,
+holds the wrist orientation fixed, and commands `MoveCartesian` + gripper — the
+same executor and safety gates (`--workspace-min/max`, `--max-step-mm`,
+typed-`yes` confirm) as `replay_actions.py`. `--replan-steps` sets how many steps
+of each chunk run before re-querying (closed-loop). It does NOT need jax/openpi on
+the robot PC — inference is remote.
+
+Three things the node keeps aligned with training, because each silently corrupts
+the policy otherwise: the state rotvec is sent as **zero** (training zeroed it, so
+its norm-stat span is zero and a real rotvec would explode the input); cameras are
+`camera_top`→`image`, `camera_wrist`→`wrist_image`; the gripper is raw xarm units,
+absolute in the action.
 
 ## Known issues in the upstream `icon_arm` package
 

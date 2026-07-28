@@ -12,3 +12,10 @@ examples/**/__pycache__
 /scripts/hardware/__pycache__
 src/openpi/__pycache__/
 src/openpi/shared/__pycache__/
+src/openpi/models/__pycache__/
+src/openpi/models_pytorch/__pycache__
+src/openpi/policies/__pycache__
+src/openpi/serving/__pycache__
+src/openpi/models/utils/__pycache__
+src/openpi/training/misc/__pycache__
+packages/openpi-client/src/openpi_client/__pycache__
