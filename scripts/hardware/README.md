@@ -4,15 +4,46 @@ Real-robot counterpart of the continual-learning experiments: collect
 demonstrations on the xArm, train pi0.5 on a pretrain split, then weighted-TACO
 finetune on a held-out split.
 
-Work splits across two machines and three environments:
+**Training runs on the GPU box. Everything else runs on the lab robot PC**, which has
+the arm, the cameras and an RTX 4090 — so collection *and* policy serving/deployment
+are both local to it.
 
-| | machine | env | scripts |
+| | machine | venv | scripts |
 |---|---|---|---|
-| collect | lab robot PC (ROS 2 Humble) | `~/venvs/icon_collect` (py3.10) | `record_node_openpi.py`, `collect.sh`, `replay_actions.py`, `view_rollout.py`, `push_raw_to_hub.py` |
-| convert | GPU box | `openpi/.venv` (py3.11, uv) | `convert_hw_to_lerobot.py`, `inspect_dataset.py` |
-| train | GPU box | `openpi/.venv` | `train_hardware_single.py`, `scripts/compute_norm_stats.py`, the TACO drivers |
-| serve | either GPU box | `openpi/.venv` | `serve_hardware_single.py` |
-| deploy | robot PC | ROS 2 overlay + `openpi-client` | `deploy_node.py` |
+| collect | robot PC | **ROS** | `record_node_openpi.py`, `collect.sh`, `view_rollout.py`, `push_raw_to_hub.py` |
+| replay (`--execute`) | robot PC | **ROS** | `replay_actions.py` |
+| replay (dry run) | either | **openpi** | `replay_actions.py` |
+| convert | GPU box | **openpi** | `convert_hw_to_lerobot.py`, `inspect_dataset.py` |
+| train | GPU box | **openpi** | `train_hardware_single.py`, `scripts/compute_norm_stats.py`, the TACO drivers |
+| serve | robot PC | **openpi** | `serve_hardware_single.py` |
+| deploy | robot PC | **ROS** + `openpi-client` | `deploy_node.py` |
+
+### The two venvs (their names are confusingly similar — check which you are in)
+
+| | path | python | how to enter | has |
+|---|---|---|---|---|
+| **ROS** | `~/venvs/pi05_taco` | 3.10, `--system-site-packages` | `source ~/venvs/pi05_taco/bin/activate` | `rclpy`, `cv_bridge`, `xarm_msgs`, `numpy<2`, `opencv-python`, `scipy`, `huggingface_hub`, `openpi-client` |
+| **openpi** | `pi05_taco/.venv` | 3.11, uv-managed | `uv run <cmd>` from `pi05_taco/` | `jax`, `torch`, `lerobot`, `openpi` |
+
+Rules of thumb: anything that talks to ROS 2 or the arm runs in the **ROS** venv with
+`python <script>`; anything that touches jax/openpi/lerobot runs in the **openpi** venv
+via `uv run`. Never `pip install` jax or openpi into the ROS venv, and never let numpy
+reach 2.x there — `cv_bridge`'s compiled extension is built against the 1.x C-API and
+segfaults otherwise.
+
+`uv run` picks `pi05_taco/.venv` automatically, so it does not need activating. If a
+ROS venv is active in the same shell, `uv` prints a `VIRTUAL_ENV does not match` warning
+and ignores it — harmless, but it means `uv run` never accidentally uses the ROS venv.
+
+Training needs the GPU box because even a single-task finetune was run with
+`--fsdp-devices 2` at batch 32; full-param pi0.5 with AdamW wants ~37 GB, against the
+4090's ~17.6 GB usable.
+
+**Inference does not.** Serving needs only ~6.5 GB (params, no optimizer state, no
+backward activations), so once a checkpoint is trained you pull it down and run it
+entirely on the robot PC: the policy server and the ROS client are two terminals on
+that one machine, `--host localhost`. No remote GPU, no port forwarding, and no cloud
+round-trip inside the control loop.
 
 The Co-Diff venv is not used anywhere in this pipeline.
 
@@ -45,7 +76,8 @@ pip install "numpy<2" opencv-python scipy huggingface_hub   # huggingface_hub is
 Copy this directory to the robot PC (it has no openpi dependency):
 
 
-Then bring up the arm and both cameras:
+Then bring up the arm and both cameras. **This four-process set is for collection**
+(steps 2–4); deploy in step 6 uses only the first two — see the warning there.
 
 ```bash
 ros2 launch icon_arm xarm.launch.py
@@ -53,7 +85,11 @@ ros2 launch icon_arm camera.launch.py select_cameras:=top,wrist
 ros2 run spacenav spacenav_node
 ros2 run icon_arm xarm_teleop_node
 ```
-press 'h' in xarm_teleop_mode terminal when ready to start collecting data.
+
+Press `h` **in the `xarm_teleop_node` terminal** when ready to start collecting. That
+terminal must have keyboard focus: the node reads stdin directly, so `h` typed anywhere
+else is ignored and the SpaceMouse will appear dead — teleop starts with motion disabled
+and `h` is what enables it (moves to the teleop pose and switches to mode 1).
 
 ## 1. Define the tasks
 
@@ -71,6 +107,8 @@ python scripts/hardware/tasks.py --split finetune --instructions-only
 ```
 
 ## 2. Collect
+
+ROS venv (`record_node_openpi.py` needs `rclpy`/`cv_bridge`/`xarm_msgs`):
 
 ```bash
 source ~/venvs/pi05_taco/bin/activate
@@ -102,13 +140,16 @@ Everything is stored **raw, in arm-native units** (xyz mm, rpy rad, gripper ~-10
 the raw data stays re-interpretable if a choice turns out wrong.
 
 At 400 demos × ~30 s × 2 cameras this is roughly 60–90 GB. Push to Hugging Face Hub
-in batches rather than at the end — this replaces rsyncing directly to the GPU box,
-so the two machines don't need direct network access to each other, only both
-needing HF access:
+in batches rather than at the end — this is how the data gets to the GPU box for
+conversion and training, and doubles as the off-machine backup, so the two machines
+never need direct network access to each other:
+
+ROS venv (the raw data is on the robot PC; `huggingface_hub` is installed there):
 
 ```bash
-uv run huggingface-cli login          # once, with YOUR write token
-python push_raw_to_hub.py --expect-user aayushis196
+source ~/venvs/pi05_taco/bin/activate
+huggingface-cli login                 # once, with YOUR write token
+python scripts/hardware/push_raw_to_hub.py --expect-user aayushis196
 ```
 
 Raw recordings land in their own dataset repo (`aayushis196/icon_arm-raw`), separate
@@ -158,11 +199,15 @@ Notes on the choices:
 
 On the robot PC, right after recording, a quick side-by-side render of the raw
 rollout catches a miscropped/occluded camera or a bad reset before the trip to
-the GPU box:
+the GPU box. ROS venv (only needs numpy + opencv, both already there):
 
 ```bash
-python scripts/hardware/view_rollout.py $ICON_RAW_ROOT/pretrain/push_bin_left/rollout_000 --out /tmp/rollout_000.mp4
+source ~/venvs/pi05_taco/bin/activate
+python scripts/hardware/view_rollout.py $ICON_RAW_ROOT/pretrain/push_bin_left/rollout_000 --out ~/Videos/rollout_000.mp4
 ```
+
+Write the mp4 somewhere under `$HOME`, not `/tmp`: VLC here is a snap and cannot read
+the host's `/tmp`, so a file written there fails to open with a misleading MRL error.
 
 Takes a `rollout_NNN/` dir (or its `rollout.npz` directly), stacks `camera_top` +
 `camera_wrist` side by side, and burns in an elapsed-time + frame-index overlay —
@@ -188,12 +233,14 @@ Then, before collecting the remaining ~397 demos, do the three throwaway-demo ga
 This is the one test that proves the action space round-trips. Two stages:
 
 ```bash
-# on the GPU box -- no robot involved
+# openpi venv -- no robot involved
 uv run scripts/hardware/inspect_dataset.py --episode 0 --export ep0.npz
 uv run scripts/hardware/replay_actions.py --episode-npz ep0.npz     # dry run
 
-# rsync ep0.npz to the robot PC, then, arm powered and e-stop in hand:
-python replay_actions.py --episode-npz ep0.npz --execute
+# ROS venv on the robot PC (rsync ep0.npz over first if it was made elsewhere),
+# arm powered and e-stop in hand:
+source ~/venvs/pi05_taco/bin/activate
+python scripts/hardware/replay_actions.py --episode-npz ep0.npz --execute
 ```
 
 The dry run integrates the actions and checks they reproduce the recorded
@@ -249,30 +296,81 @@ uninformative. Save every 1k, eval several checkpoints, keep the best by success
 
 ## 6. Test on hardware
 
-Two processes: a policy server on a GPU box (this one or the robot PC's GPU) and a
-ROS 2 client node on the robot PC. The client's `--host` points at whichever GPU
-runs the server, so the model can live on either machine.
+Training happens on the GPU box, but **eval is entirely local to the robot PC**. Pull the
+trained checkpoint down from the Hub once, then run two processes in **two terminals on
+the robot PC**: the policy server (openpi venv, uses the 4090) and the ROS 2 client node
+(ROS venv, talks to the arm). They speak over a local websocket, so nothing leaves the
+machine at rollout time.
 
 ```bash
-# GPU box (either one): serve the checkpoint. Loads norm stats from inside the
-# checkpoint, so no dataset is needed here.
+# once: fetch the checkpoint trained on the GPU box. HF_HOME must be overridden
+# because download_from_hf.py defaults to a /data path that does not exist here.
+HF_HOME=~/hf-cache uv run python scripts/download_from_hf.py <exp-name>/<step> \
+  --repo aayushis196/pi05-icon-arm --out ./checkpoints/
+
+# once: the thin client in the ROS venv -- numpy/msgpack/websockets only, no jax
+# or torch, and it respects the numpy<2 cv_bridge pin.
+source ~/venvs/pi05_taco/bin/activate
+pip install -e packages/openpi-client
+```
+
+**Do the open-loop [`replay_actions.py`](replay_actions.py) gate first** (step 4), before
+any policy. It proves the action space round-trips on the arm independently of whether
+the policy is any good — so if the policy then misbehaves, you know it is the model and
+not the executor.
+
+Bring up **only the arm and the cameras** — two of the four launches from step 0:
+
+```bash
+ros2 launch icon_arm xarm.launch.py
+ros2 launch icon_arm camera.launch.py select_cameras:=top,wrist
+```
+
+> **Do not run `spacenav_node` or `xarm_teleop_node` for deploy, and do not press `h`.**
+> Those are collection-only. Teleop's go-home puts the arm in **mode 1** (servo) while
+> `deploy_node.py` needs **mode 0** for `set_position`, so leaving it running makes the
+> policy's commands silently do nothing — and two processes commanding one arm is unsafe
+> regardless. `deploy_node.enable()` does its own `motion_enable` / `set_mode(0)` /
+> `set_state(0)` / gripper enable+mode+speed, so nothing else has to run first.
+
+```bash
+# terminal A -- openpi venv. Loads norm stats from inside the checkpoint,
+# so no dataset is needed here. First inference JIT-compiles (~9 s); after
+# that it is ~80 ms per 10-step chunk.
 uv run scripts/hardware/serve_hardware_single.py \
-  --checkpoint checkpoints/pi05_icon_arm_single/icon_single_bird/5000 \
+  --checkpoint checkpoints/icon_single_bird_iter10k/9999 \
   --task pick_bird_into_bin --port 8000
 
-# robot PC (ROS 2 overlay + `pip install -e packages/openpi-client`), arm powered,
-# cameras up, e-stop in hand:
-python scripts/hardware/deploy_node.py --host <gpu-host> --port 8000 \
+# terminal B -- ROS venv, arm powered, cameras up, e-stop in hand
+source ~/venvs/pi05_taco/bin/activate
+python scripts/hardware/deploy_node.py --host localhost --port 8000 \
   --task pick_bird_into_bin --replan-steps 5
 ```
+
+Expect two things on a first run, both normal: the **first inference pauses ~9 s** while
+JAX compiles (with the arm live and already confirmed), and **motion is slower than the
+demos** because execution blocks on `set_position` per step — see the note below.
+
+A checkpoint pulled with `download_from_hf.py` lands flat as
+`checkpoints/<exp-name>/<step>` (as above); on the GPU box a training run writes to
+`checkpoints/pi05_icon_arm_single/<exp-name>/<step>`. Point `--checkpoint` at whichever
+layout you have — `serve_hardware_single.py` only requires that it contain `params/` and
+`assets/<asset_id>/norm_stats.json`, and `--asset-id` must match what it was trained
+with (default `icon_arm_single`) or the norm stats will not resolve.
 
 The client grabs `camera_top` + `camera_wrist` + EE pose + gripper, sends the obs,
 gets a 7-D action chunk, integrates the translation deltas from the current pose,
 holds the wrist orientation fixed, and commands `MoveCartesian` + gripper — the
 same executor and safety gates (`--workspace-min/max`, `--max-step-mm`,
 typed-`yes` confirm) as `replay_actions.py`. `--replan-steps` sets how many steps
-of each chunk run before re-querying (closed-loop). It does NOT need jax/openpi on
-the robot PC — inference is remote.
+of each chunk run before re-querying (closed-loop). The node itself needs no
+jax/openpi — only `openpi-client` — so the ROS venv stays light even though the
+server happens to be on the same machine.
+
+Execution commands a **blocking `set_position` per step**, which is safe but runs at
+only a few Hz, well under the 10 Hz the action chunk assumes. That is fine for
+bring-up — the motion is just slower than demonstrated. For smooth runtime the change
+is to stream `set_servo_cartesian` instead, once you have confirmed it moves correctly.
 
 Three things the node keeps aligned with training, because each silently corrupts
 the policy otherwise: the state rotvec is sent as **zero** (training zeroed it, so

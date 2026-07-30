@@ -15,14 +15,22 @@ pull anything from it.
 
 ## Machines and environments (three, never mixed)
 
-- **Robot PC**: ROS 2 Humble. Collection venv `~/venvs/icon_collect` (py3.10,
+- **Robot PC**: ROS 2 Humble. Collection venv is **`~/venvs/pi05_taco`** (py3.10,
   `--system-site-packages`; numpy MUST stay <2 or cv_bridge segfaults). Runs
-  `record_node_openpi.py`, `replay_actions.py`, `deploy_node.py` (deploy also needs
+  `record_node_openpi.py`, `replay_actions.py --execute`, `view_rollout.py`,
+  `push_raw_to_hub.py`, `deploy_node.py` (deploy also needs
   `pip install -e packages/openpi-client`, but NOT jax/openpi).
-- **GPU box** (this repo's host): `openpi/.venv` (py3.11, uv). Conversion, training,
-  serving.
-- The policy server can run on **either** GPU (this box or the robot PC's GPU); the
-  deploy node's `--host` points at whichever.
+  Note the near-collision: `~/venvs/pi05_taco` is the **ROS** venv, while
+  `pi05_taco/.venv` (entered via `uv run`) is the **openpi** one. Easy to conflate.
+- **GPU box**: `openpi/.venv` (py3.11, uv). Conversion and training. Training needs it —
+  even a single-task finetune ran `--fsdp-devices 2` at batch 32, and full-param pi0.5
+  with AdamW wants ~37 GB.
+- **Serving runs on the robot PC**, not the GPU box: it has an RTX 4090 (~17.6 GiB usable
+  to JAX) and inference peaks at ~6.4 GiB — no optimizer state, no backward activations.
+  So server and deploy node are two terminals on the robot PC with `--host localhost`;
+  no port forwarding, and no cloud round-trip inside the control loop. Checkpoints get
+  there via `download_from_hf.py` (needs `HF_HOME=~/hf-cache` — its `/data` default does
+  not exist on the robot PC).
 
 ## Data locations (not in git)
 
@@ -113,7 +121,25 @@ demos beats more steps/higher LR if it underfits generalization.
 - The two upstream executors are joint-space (`MoveJoint`); our actions are EE-pose
   deltas (`MoveCartesian`). Use `replay_actions.py` / `deploy_node.py`.
  
-## Two things I couldn't verify here, and one to watch
-- deploy_node.py isn't compile-checked — it imports rclpy/cv_bridge/xarm_msgs, none of which exist on gpu box. It'll get its first real parse on the robot PC. The pure-Python logic (integration, safety) mirrors the working replay_actions.py, but treat the first run as a bring-up.
-- Do the open-loop replay_actions.py gate first, before the policy. That proves the action-space round-trips on the arm independently of whether the policy is any good — so if the policy misbehaves you know it's the model, not the executor.
-- Execution is blocking set_position per step — safe but only a few Hz, well under the 10 Hz the chunk assumes. Fine for bring-up (motion is just slower); for smooth runtime you'd switch to set_servo_cartesian streaming, a later change once you confirm it moves correctly.
+## Deploy bring-up status
+
+- **`deploy_node.py` has driven the arm.** Closed-loop policy execution works:
+  `serve_hardware_single.py` on the robot PC's 4090 + `deploy_node.py --host localhost`,
+  with the `icon_single_bird_iter10k/9999` checkpoint on `pick_bird_into_bin`. The
+  server/client split, the zeroed state rotvec, the camera mapping and the gripper
+  units are all confirmed against real hardware, not just in principle.
+- **Do not run `xarm_teleop_node` or `spacenav_node` during deploy.** They are
+  collection-only, and teleop sets **mode 1** (servo) while `deploy_node.py` needs
+  **mode 0** for `set_position` — the same silent mode mismatch that made teleop look
+  dead earlier. `deploy_node.enable()` does the full motion_enable / mode / state /
+  gripper sequence itself, so only `xarm.launch.py` + `camera.launch.py` are needed.
+- **The open-loop `replay_actions.py --execute` gate passed on the arm.** The action
+  space round-trips on real hardware, so a misbehaving policy is the model, not the
+  executor. Its dry run also reported integration error ~2e-7 mm / 1.5e-7 rad.
+- **Still open: execution is a blocking `set_position` per step** — safe but only a few
+  Hz, well under the 10 Hz the chunk assumes. Fine for bring-up (motion is just slower
+  than demonstrated); for smooth runtime switch to `set_servo_cartesian` streaming, once
+  you have confirmed it moves correctly.
+- **Watch the first inference: ~9 s of JIT compile**, then ~80 ms per 10-step chunk.
+  Warm the server with one throwaway `infer` before the arm is live, or the first
+  control step stalls ~9 s with the robot powered.

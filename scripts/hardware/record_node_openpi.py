@@ -25,9 +25,9 @@ Usage (robot PC):
 
     source /opt/ros/humble/setup.bash
     source ~/xArm_ws/install/setup.bash
-    source ~/venvs/icon_collect/bin/activate
+    source ~/venvs/pi05_taco/bin/activate      # the ROS venv, not pi05_taco/.venv
 
-    python record_node_openpi.py --task pick_apple_into_bin --num-episodes 50
+    python record_node_openpi.py --task pick_bird_into_bin --num-episodes 50
 """
 
 import argparse
