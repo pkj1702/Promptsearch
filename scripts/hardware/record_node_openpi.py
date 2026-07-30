@@ -55,6 +55,10 @@ DEFAULT_CAMERAS = ("camera_top", "camera_wrist")
 DEFAULT_OUT_ROOT = os.path.expanduser("~/icon_arm_data/raw")
 
 
+class StreamStalled(RuntimeError):
+    """A camera or robot_state stream went quiet mid-episode."""
+
+
 class OpenPiRecorder(Node):
     """Records synchronized {EE pose, gripper, joint angles, RGB} at a fixed rate."""
 
@@ -150,14 +154,26 @@ class OpenPiRecorder(Node):
         self.rgb_images = {}
         self.received_robot_state = False
 
-    def _next_sample(self):
+    def _next_sample(self, stall_timeout_s: float = 5.0):
         """Wait until the robot state AND every camera have a *new* frame.
 
         This is what keeps observation/action pairs tight, and it is the same
         staleness contract the inference node has to honor.
+
+        Raises ``StreamStalled`` if a stream goes quiet for ``stall_timeout_s``,
+        so a dead camera aborts the episode instead of hanging the session.
         """
+        # timeout_sec so the C-level wait returns to Python periodically -- without
+        # it a stalled camera makes Ctrl-C unresponsive until the next message lands.
+        deadline = time.monotonic() + stall_timeout_s
         while (not self.received_robot_state) or (len(self.rgb_images) < len(self.cameras)):
-            rclpy.spin_once(self)
+            rclpy.spin_once(self, timeout_sec=0.1)
+            if time.monotonic() > deadline:
+                missing = [c for c in self.cameras if c not in self.rgb_images]
+                raise StreamStalled(
+                    f"no new data for {stall_timeout_s}s "
+                    f"(missing cameras: {missing or 'none'}, robot_state: {self.received_robot_state})"
+                )
         images = copy.deepcopy(self.rgb_images)
         state = self.robot_state
         self.received_robot_state = False
@@ -222,6 +238,9 @@ class OpenPiRecorder(Node):
                     next_deadline = time.monotonic() + period
         except KeyboardInterrupt:
             self.get_logger().info("stopped by operator")
+        except StreamStalled as e:
+            self.get_logger().error(f"stream stalled: {e}")
+            return {"_stalled": True}
 
         n = len(state)
         if n == 0:
@@ -350,6 +369,10 @@ def main():
 
             print("recording... Ctrl-C to stop")
             arrays = node.record_episode(max_seconds=args.max_seconds)
+
+            if arrays.pop("_stalled", False):
+                print("  stream stalled -- discarded. Check the camera/driver, then press Enter to retry.")
+                continue
 
             n = int(arrays["state"].shape[0]) if arrays else 0
             if n < args.min_frames:

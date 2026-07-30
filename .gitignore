@@ -4,6 +4,7 @@
 /data
 /.claude
 /wandb
+<<<<<<< Updated upstream
 /scripts/__pycache__
 /src/openpi/__pycache__
 /src/openpi/training/__pycache__
@@ -19,3 +20,7 @@ src/openpi/serving/__pycache__
 src/openpi/models/utils/__pycache__
 src/openpi/training/misc/__pycache__
 packages/openpi-client/src/openpi_client/__pycache__
+=======
+__pycache__/
+examples/**/.venv
+>>>>>>> Stashed changes

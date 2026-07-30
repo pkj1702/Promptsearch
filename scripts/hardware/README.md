@@ -73,6 +73,7 @@ python scripts/hardware/tasks.py --split finetune --instructions-only
 ## 2. Collect
 
 ```bash
+source ~/venvs/pi05_taco/bin/activate
 export ICON_RAW_ROOT=~/icon_arm_data/raw
 export ICON_OPERATOR=aayushi          # recorded into each meta.json
 
@@ -107,7 +108,7 @@ needing HF access:
 
 ```bash
 uv run huggingface-cli login          # once, with YOUR write token
-python scripts/hardware/push_raw_to_hub.py --expect-user aayushis196
+python push_raw_to_hub.py --expect-user aayushis196
 ```
 
 Raw recordings land in their own dataset repo (`aayushis196/icon_arm-raw`), separate

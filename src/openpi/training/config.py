@@ -942,6 +942,46 @@ _CONFIGS = [
         ema_decay=None,
         wandb_enabled=False,
     ),
+    # Debug-only: LoRA variant of pi05_icon_arm_pretrain, for the "overfit a single
+    # episode" gate check on GPUs too small for full fine-tuning (full pi0.5 + AdamW
+    # needs ~40GB; freeze_filter here makes AdamW skip state for everything but the
+    # LoRA adapters, matching pi05_libero90mix_lora's pattern). NOT the config used
+    # for the real pretrain run -- that's pi05_icon_arm_pretrain, full-param, on
+    # adequate hardware.
+    TrainConfig(
+        name="pi05_icon_arm_pretrain_lora_debug",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotIconArmDataConfig(
+            repo_id="aayushis196/icon_arm",
+            assets=AssetsConfig(assets_dir="./assets/pi05_icon_arm_pretrain", asset_id="icon_arm"),
+            base_config=DataConfig(prompt_from_task=True),
+            task_names_keep=ICON_ARM_PRETRAIN_INSTRUCTIONS,
+        ),
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
     # Finetune phase on the held-out hardware task(s). The weighted-TACO driver
     # loads the pretrain checkpoint and supplies its own drift penalty; this entry
     # provides the model/data/optimizer shape it builds from.
