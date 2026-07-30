@@ -36,12 +36,12 @@ class Task:
 TASKS: tuple[Task, ...] = (
     # --- pretrain: the distribution the TACO drift penalty protects ---
     Task("pick_bird_into_bin", "pick up the red bird and place it in the black bin", PRETRAIN, 50),
-    Task("pick_apple_onto_cloth", "pick up the red apple and place it on the white cloth", PRETRAIN, 50),
-    Task("push_bin_left", "push the black bin to the left", PRETRAIN, 50),
-    Task("lift_cloth_corner", "lift the corner of the white cloth", PRETRAIN, 50),
-    Task("stack_apple_on_bin", "place the red apple on top of the black bin", PRETRAIN, 50),
-    Task("move_apple_to_center", "move the red apple to the center of the table", PRETRAIN, 50),
-    # --- finetune: the held-out new task(s) ---
+    Task("pick_2birds_into_bin", "pick up the red and the green bird and place it on the black bin",PRETRAIN, 50),
+    Task("put_marker_in_mug", "put the green marker in the  red mug", PRETRAIN, 50),
+    Task("put_marker_in_bowl", "put the green marker in the grey bowl", PRETRAIN, 50),
+    Task("open_top_drawer", "open the top drawer of the cabinet", PRETRAIN, 50),
+     # --- finetune: the held-out new task(s) ---
+    Task("move_apple_to_center", "move the red apple to the center of the table", FINETUNE, 50),
     Task("wipe_table_with_cloth", "wipe the table with the white cloth", FINETUNE, 50),
     Task("put_cloth_into_bin", "put the white cloth into the black bin", FINETUNE, 50),
 )
