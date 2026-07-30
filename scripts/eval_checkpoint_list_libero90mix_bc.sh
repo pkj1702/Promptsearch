@@ -50,9 +50,8 @@ if [[ $# -gt 0 ]]; then
   CKPTS=("$@")
 else
   CKPTS=(
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_items-into-basket_lr2.5e-5_500/499
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_pot-on-stove_lr2.5e-5_500/499
-    /data/aayushi/checkpoints/pi05_libero90mix_lora/pi05_l90mix_lora_mugs_lr2.5e-5_1000/999
+   /home/nvidia/aayushi/openpi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_l2all_items-into-basket_lam0_02_iter500/499
+   /home/nvidia/aayushi/openpi/checkpoints/pi05_libero90mix_taco/pi05_l90mix_l2all_pot-on-stove_lam0_02_iter500/499
   )
 fi
     

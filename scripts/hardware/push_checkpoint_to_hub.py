@@ -33,6 +33,8 @@ from huggingface_hub import HfApi
 
 # Files copied from the parent run dir alongside the checkpoint, if they exist.
 PARENT_METADATA = ("hparams.json", "train_metrics.jsonl")
+# train_state is resume-only (~60% of a checkpoint) and useless for serving.
+IGNORE = ["train_state", "train_state/*"]
 
 
 def parse_args():
@@ -73,12 +75,13 @@ def main():
     # Default repo layout: <exp>/<step> (the checkpoint's last two path parts).
     path_in_repo = args.path_in_repo or f"{ckpt.parent.name}/{ckpt.name}"
 
-    files = [p for p in ckpt.rglob("*") if p.is_file()]
+    # Size report excludes train_state, since that is not uploaded.
+    files = [p for p in ckpt.rglob("*") if p.is_file() and "train_state" not in p.relative_to(ckpt).parts]
     total_mb = sum(p.stat().st_size for p in files) // 1_000_000
     parent_meta = [ckpt.parent / name for name in PARENT_METADATA if (ckpt.parent / name).is_file()]
 
     print(f"checkpoint : {ckpt}")
-    print(f"  files    : {len(files)} ({total_mb} MB)")
+    print(f"  files    : {len(files)} ({total_mb} MB, train_state excluded)")
     print(f"  metadata : {[m.name for m in parent_meta] or 'none found in parent'}")
     print(f"  -> {args.repo}/{path_in_repo}  (model, private={args.private})")
 
@@ -99,13 +102,31 @@ def main():
         return
 
     api.create_repo(args.repo, repo_type="model", private=args.private, exist_ok=True)
-    api.upload_folder(
-        repo_id=args.repo,
-        repo_type="model",
-        folder_path=str(ckpt),
-        path_in_repo=path_in_repo,
-        commit_message=f"add checkpoint {path_in_repo}",
-    )
+    # create_repo(exist_ok=True) does NOT change an existing repo's visibility, so a
+    # --public run into a repo first made private still commits to a private repo and
+    # hits the private-storage limit. Enforce it explicitly.
+    try:
+        api.update_repo_settings(repo_id=args.repo, repo_type="model", private=args.private)
+        print(f"repo set to {'PRIVATE' if args.private else 'PUBLIC'}")
+    except Exception as e:
+        print(f"[warn] could not set visibility on {args.repo} (private={args.private}): {e}")
+
+    # Skip if this step's params are already in the repo (idempotent re-runs).
+    try:
+        existing = set(api.list_repo_files(args.repo, repo_type="model"))
+    except Exception:
+        existing = set()
+    if any(f.startswith(f"{path_in_repo}/params/") for f in existing):
+        print(f"{path_in_repo}/params already in repo -- skipping folder upload")
+    else:
+        api.upload_folder(
+            repo_id=args.repo,
+            repo_type="model",
+            folder_path=str(ckpt),
+            path_in_repo=path_in_repo,
+            ignore_patterns=IGNORE,
+            commit_message=f"add checkpoint {path_in_repo}",
+        )
     for meta in parent_meta:
         api.upload_file(
             repo_id=args.repo,
