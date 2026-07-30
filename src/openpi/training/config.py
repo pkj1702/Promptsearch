@@ -623,13 +623,13 @@ class TrainConfig:
 # Regenerate with: python scripts/hardware/tasks.py --split <split> --instructions-only
 ICON_ARM_PRETRAIN_INSTRUCTIONS = (
     "pick up the red bird and place it in the black bin",
-    "pick up the red apple and place it on the white cloth",
-    "push the black bin to the left",
-    "lift the corner of the white cloth",
-    "place the red apple on top of the black bin",
-    "move the red apple to the center of the table",
+    "pick up the red and the green bird and place it on the black bin",
+    "put the green marker in the  red mug",
+    "put the green marker in the grey bowl",
+    "open the top drawer of the cabinet",
 )
 ICON_ARM_FINETUNE_INSTRUCTIONS = (
+    "move the red apple to the center of the table",
     "wipe the table with the white cloth",
     "put the white cloth into the black bin",
 )
