@@ -77,15 +77,16 @@ class Args:
     """Skip episodes with fewer frames than this after subsampling."""
     robot_type: str = "xarm7"
     overwrite: bool = False
-    """Delete an existing dataset at the output path. Off by default."""
-    zero_rotation: bool = False
-    """Force the rotation dims (state rotvec + action rotation delta) to zero.
-    Use for tasks where the wrist orientation is held fixed: the true rotation delta
-    is ~0, so those dims carry only IK/euler-wrap jitter (~1 deg spikes). Quantile
-    norm divides by their ~1e-5 spread and amplifies that jitter into normalized
-    targets of ~2500, which blows up the flow-matching loss (verified on rollout_002
-    and rollout_008 of pick_bird_into_bin). Zeroing makes them a constant the model
-    learns trivially. Leave off for tasks that genuinely rotate the end effector."""
+    """Delete an existing dataset at the output path and rebuild it. Off by default."""
+    append: bool = False
+    """Append to an existing dataset instead of rebuilding it: convert only tasks
+    whose instruction is NOT already in the dataset, and add their episodes. Tasks
+    already present (matched by instruction string) are skipped untouched -- so
+    re-running after collecting new tasks does not re-convert the old ones, and
+    cannot disturb their episodes. Mutually exclusive with --overwrite.
+
+    Rotation zeroing is per-task via Task.zero_rotation in tasks.py (a dataset can
+    mix fixed-wrist tasks, which are zeroed, and rotating tasks, which are not)."""
     push_to_hub: bool = False
 
 
@@ -169,39 +170,61 @@ def find_rollouts(raw_root: pathlib.Path) -> list[tuple[task_registry.Task, path
 
 
 def main(args: Args) -> None:
-    output_path = HF_LEROBOT_HOME / args.repo_name
-    if output_path.exists():
-        if not args.overwrite:
-            raise SystemExit(f"{output_path} already exists. Pass --overwrite to replace it.")
-        print(f"removing existing dataset at {output_path}")
-        shutil.rmtree(output_path)
+    if args.append and args.overwrite:
+        raise SystemExit("--append and --overwrite are mutually exclusive")
 
+    output_path = HF_LEROBOT_HOME / args.repo_name
     rollouts = find_rollouts(args.raw_root)
     if not rollouts:
         raise SystemExit(f"no rollouts found under {args.raw_root}")
-    print(f"found {len(rollouts)} rollout(s) across {len({t.name for t, _ in rollouts})} task(s)")
 
     img_shape = (args.image_size, args.image_size, 3)
-    dataset = LeRobotDataset.create(
-        repo_id=args.repo_name,
-        robot_type=args.robot_type,
-        fps=args.target_fps,
-        features={
-            "image": {"dtype": "image", "shape": img_shape, "names": ["height", "width", "channel"]},
-            "wrist_image": {"dtype": "image", "shape": img_shape, "names": ["height", "width", "channel"]},
-            "state": {"dtype": "float32", "shape": (STATE_DIM,), "names": ["state"]},
-            "actions": {"dtype": "float32", "shape": (ACTION_DIM,), "names": ["actions"]},
-        },
-        image_writer_threads=10,
-        image_writer_processes=5,
-    )
+    features = {
+        "image": {"dtype": "image", "shape": img_shape, "names": ["height", "width", "channel"]},
+        "wrist_image": {"dtype": "image", "shape": img_shape, "names": ["height", "width", "channel"]},
+        "state": {"dtype": "float32", "shape": (STATE_DIM,), "names": ["state"]},
+        "actions": {"dtype": "float32", "shape": (ACTION_DIM,), "names": ["actions"]},
+    }
+
+    if args.append:
+        if not output_path.exists():
+            raise SystemExit(f"{output_path} does not exist -- run without --append to create it first.")
+        dataset = LeRobotDataset(args.repo_name)
+        present = set(dataset.meta.tasks.values())
+        kept = [(t, d) for t, d in rollouts if t.instruction not in present]
+        skipped_tasks = sorted({t.name for t, _ in rollouts} - {t.name for t, _ in kept})
+        print(f"appending to {output_path} ({dataset.num_episodes} episodes already present)")
+        if skipped_tasks:
+            print(f"skipping tasks already in dataset: {skipped_tasks}")
+        if not kept:
+            print("every task in the raw root is already in the dataset -- nothing to append.")
+            return
+        rollouts = kept
+    else:
+        if output_path.exists():
+            if not args.overwrite:
+                raise SystemExit(
+                    f"{output_path} already exists. Pass --overwrite to replace it, or --append to add tasks."
+                )
+            print(f"removing existing dataset at {output_path}")
+            shutil.rmtree(output_path)
+        dataset = LeRobotDataset.create(
+            repo_id=args.repo_name,
+            robot_type=args.robot_type,
+            fps=args.target_fps,
+            features=features,
+            image_writer_threads=10,
+            image_writer_processes=5,
+        )
+
+    print(f"converting {len(rollouts)} rollout(s) across {len({t.name for t, _ in rollouts})} task(s)")
 
     per_task_counts: dict[str, int] = {}
     all_actions: list[np.ndarray] = []
     skipped: list[str] = []
 
     for task, rollout_dir in rollouts:
-        episode = load_rollout(rollout_dir, args.target_fps, zero_rotation=args.zero_rotation)
+        episode = load_rollout(rollout_dir, args.target_fps, zero_rotation=task.zero_rotation)
         if episode is None:
             skipped.append(f"{rollout_dir}: no rollout.npz")
             continue
@@ -236,7 +259,8 @@ def main(args: Args) -> None:
         raise SystemExit("every rollout was skipped; nothing written")
 
     # Record the conventions next to the data so the serving node can assert on
-    # them instead of assuming.
+    # them instead of assuming. zero_rotation is per-task now, so record the map.
+    # Rewrite it each run (append included) so it reflects the full registry.
     (output_path / "icon_arm_meta.json").write_text(
         json.dumps(
             {
@@ -244,7 +268,7 @@ def main(args: Args) -> None:
                 "action_layout": ["dx_mm", "dy_mm", "dz_mm", "d_rotvec_x", "d_rotvec_y", "d_rotvec_z", "gripper_raw"],
                 "action_is_delta": [True] * 6 + [False],
                 "rotation_delta_frame": "world (R_cmd = dR @ R_cur)",
-                "zero_rotation": args.zero_rotation,
+                "zero_rotation_by_task": {t.name: t.zero_rotation for t in task_registry.TASKS},
                 "fps": args.target_fps,
                 "image_resize": f"resize_with_pad to {args.image_size}x{args.image_size}",
                 "cameras": CAMERA_TO_FEATURE,
@@ -256,8 +280,9 @@ def main(args: Args) -> None:
     )
 
     actions = np.concatenate(all_actions)
-    print(f"\nwrote {output_path}")
-    print(f"episodes: {sum(per_task_counts.values())}, frames: {len(actions)}")
+    verb = "appended to" if args.append else "wrote"
+    print(f"\n{verb} {output_path}  (dataset now {dataset.num_episodes} episodes)")
+    print(f"this run: episodes {sum(per_task_counts.values())}, frames {len(actions)}")
     for name, count in sorted(per_task_counts.items()):
         print(f"  {name:<28} {count}")
     if skipped:
@@ -276,6 +301,12 @@ def main(args: Args) -> None:
     n_big = int((np.linalg.norm(actions[:, 3:6], axis=1) > 1.0).sum())
     if n_big:
         print(f"\nWARNING: {n_big}/{len(actions)} frames have |d-rotvec| > 1.0 rad -- inspect before training")
+
+    if args.append:
+        print(
+            "\nNOTE: norm stats are now stale -- they must be recomputed over the FULL dataset "
+            "(all tasks share one norm-stat space), e.g. `compute_norm_stats.py --config-name pi05_icon_arm_pretrain`."
+        )
 
     if args.push_to_hub:
         dataset.push_to_hub(tags=["icon_arm", "xarm7"], private=True, push_videos=True, license="apache-2.0")

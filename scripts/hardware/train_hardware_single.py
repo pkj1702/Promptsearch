@@ -66,15 +66,34 @@ import openpi.training.weight_loaders as weight_loaders  # noqa: E402
 BASE_CONFIG = "pi05_icon_arm_pretrain"
 
 
-def build_config(args: argparse.Namespace) -> tuple[_config.TrainConfig, task_registry.Task]:
-    task = task_registry.get(args.task)
-    base = _config.get_config(BASE_CONFIG)
+def resolve_tasks(args: argparse.Namespace) -> list[task_registry.Task]:
+    """Select tasks from --split (all of a split), --tasks (comma list), or --task.
 
-    data = dataclasses.replace(
-        base.data,
-        assets=_config.AssetsConfig(asset_id=args.asset_id),
-        task_names_keep=(task.instruction,),
-    )
+    The dataset's own filter keeps only episodes actually present, so listing a task
+    that has not been collected yet is harmless -- it just matches nothing.
+    """
+    if args.split:
+        return list(task_registry.by_split(args.split))
+    if args.tasks:
+        return [task_registry.get(n.strip()) for n in args.tasks.split(",") if n.strip()]
+    return [task_registry.get(args.task)]
+
+
+def build_config(args: argparse.Namespace) -> tuple[_config.TrainConfig, list[task_registry.Task]]:
+    tasks = resolve_tasks(args)
+    base = _config.get_config(BASE_CONFIG)
+    keep = tuple(t.instruction for t in tasks)
+
+    # asset_id: single task isolates its norm stats under "icon_arm_single"; multi-task
+    # leaves it defaulting to the repo_id, so the stats live at the SAME path the full
+    # pi05_icon_arm_pretrain config reads from and the two share one norm-stat space.
+    if args.asset_id != "auto":
+        assets = _config.AssetsConfig(asset_id=args.asset_id)
+    elif len(tasks) == 1:
+        assets = _config.AssetsConfig(asset_id="icon_arm_single")
+    else:
+        assets = base.data.assets  # asset_id defaults to repo_id
+    data = dataclasses.replace(base.data, assets=assets, task_names_keep=keep)
 
     # Single flat LR, matching scripts/train_pi05_weighted_taco_ar.py: keep the
     # base cosine schedule but set both ends equal so it is constant after warmup.
@@ -87,7 +106,7 @@ def build_config(args: argparse.Namespace) -> tuple[_config.TrainConfig, task_re
     if args.pretrained_path is not None:
         weight_loader = weight_loaders.CheckpointWeightLoader(args.pretrained_path)
 
-    # EMA smooths single-task finetunes on small data; --ema-decay <= 0 disables it.
+    # EMA smooths finetunes on small data; --ema-decay <= 0 disables it.
     ema_decay = args.ema_decay if args.ema_decay > 0 else None
 
     # keep_period protects checkpoints at its multiples from pruning; <= 0 falls back
@@ -96,7 +115,7 @@ def build_config(args: argparse.Namespace) -> tuple[_config.TrainConfig, task_re
 
     config = dataclasses.replace(
         base,
-        name="pi05_icon_arm_single",
+        name="pi05_icon_arm_single" if len(tasks) == 1 else "pi05_icon_arm_multi",
         data=data,
         exp_name=args.exp_name,
         num_train_steps=args.num_train_steps,
@@ -111,7 +130,7 @@ def build_config(args: argparse.Namespace) -> tuple[_config.TrainConfig, task_re
         resume=args.resume,
         wandb_enabled=args.wandb,
     )
-    return config, task
+    return config, tasks
 
 
 def run_norm_stats(config: _config.TrainConfig, max_frames: int | None) -> None:
@@ -137,7 +156,7 @@ def run_norm_stats(config: _config.TrainConfig, max_frames: int | None) -> None:
     _normalize.save(output_path, norm_stats)
 
 
-def _write_hparams(args: argparse.Namespace, config: _config.TrainConfig, task: task_registry.Task) -> None:
+def _write_hparams(args: argparse.Namespace, config: _config.TrainConfig, tasks: list[task_registry.Task]) -> None:
     """Dump the full hyperparameter set to <checkpoint_dir>/hparams.json, mirroring
     scripts/train_pi05_taco.py so the checkpoint is self-documenting."""
     sched = config.lr_schedule
@@ -147,9 +166,8 @@ def _write_hparams(args: argparse.Namespace, config: _config.TrainConfig, task: 
         "cli_args": vars(args),
         "resolved": {
             "base_config": BASE_CONFIG,
-            "task": task.name,
-            "instruction": task.instruction,
-            "split": task.split,
+            "tasks": [t.name for t in tasks],
+            "instructions": list(config.data.task_names_keep),
             "num_train_steps": config.num_train_steps,
             "batch_size": config.batch_size,
             "lr_peak": getattr(sched, "peak_lr", None),
@@ -160,7 +178,8 @@ def _write_hparams(args: argparse.Namespace, config: _config.TrainConfig, task: 
             "seed": config.seed,
             "ema_decay": config.ema_decay,
             "repo_id": config.data.repo_id,
-            "asset_id": args.asset_id,
+            # config.data is the factory; the resolved asset_id defaults to repo_id.
+            "asset_id": config.data.assets.asset_id or config.data.repo_id,
             "weight_loader": type(config.weight_loader).__name__,
             "pretrained_checkpoint": getattr(config.weight_loader, "params_path", None),
             "checkpoint_dir": str(config.checkpoint_dir),
@@ -172,7 +191,7 @@ def _write_hparams(args: argparse.Namespace, config: _config.TrainConfig, task: 
     print(f"wrote hyperparameters -> {p}")
 
 
-def run_train(args: argparse.Namespace, config: _config.TrainConfig, task: task_registry.Task) -> None:
+def run_train(args: argparse.Namespace, config: _config.TrainConfig, tasks: list[task_registry.Task]) -> None:
     """A self-contained copy of scripts/train.py's loop, reusing its jitted helpers,
     plus hparams.json and train_metrics.jsonl outputs like the taco drivers."""
     import functools
@@ -209,7 +228,7 @@ def run_train(args: argparse.Namespace, config: _config.TrainConfig, task: task_
         resume=config.resume,
     )
     # checkpoint_dir now exists -> safe to write hparams.
-    _write_hparams(args, config, task)
+    _write_hparams(args, config, tasks)
     _train.init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
 
     data_loader = _data_loader.create_data_loader(config, sharding=data_sharding, shuffle=True)
@@ -264,8 +283,17 @@ def parse_args() -> argparse.Namespace:
     default_task = task_registry.by_split(task_registry.PRETRAIN)[0].name
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--mode", choices=["norm_stats", "train"], required=True)
-    p.add_argument("--task", default=default_task, help=f"task name from tasks.py (default: {default_task})")
-    p.add_argument("--asset-id", default="icon_arm_single", help="norm-stats slot under assets_dirs")
+    # Task selection: one of --task (single), --tasks (comma list), or --split (all of
+    # a split). Precedence in resolve_tasks: --split > --tasks > --task.
+    p.add_argument("--task", default=default_task, help=f"single task name from tasks.py (default: {default_task})")
+    p.add_argument("--tasks", default=None, help="comma-separated task names to train together")
+    p.add_argument("--split", choices=[task_registry.PRETRAIN, task_registry.FINETUNE], help="use all tasks of a split")
+    p.add_argument(
+        "--asset-id",
+        default="auto",
+        help="norm-stats slot under assets_dirs. 'auto' (default): 'icon_arm_single' for one task, "
+        "else the repo_id so multi-task shares stats with pi05_icon_arm_pretrain.",
+    )
     p.add_argument("--exp-name", default="icon_single")
     p.add_argument("--num-train-steps", type=int, default=5_000)
     p.add_argument("--batch-size", type=int, default=16)
@@ -308,18 +336,19 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    config, task = build_config(args)
+    config, tasks = build_config(args)
+    data_config = config.data.create(config.assets_dirs, config.model)
     print(f"mode      : {args.mode}")
-    print(f"task      : {task.name} [{task.split}]")
-    print(f"filter    : task_names_keep = ({task.instruction!r},)")
-    print(f"asset_id  : {args.asset_id}")
+    print(f"tasks     : {[t.name for t in tasks]}")
+    print(f"filter    : task_names_keep = {config.data.task_names_keep}")
+    print(f"asset_id  : {data_config.asset_id}")
     print(f"repo_id   : {config.data.repo_id}\n")
 
     if args.mode == "norm_stats":
         run_norm_stats(config, args.max_frames)
     else:
         print(f"pretrained: {config.weight_loader.params_path}\n")
-        run_train(args, config, task)
+        run_train(args, config, tasks)
 
 
 if __name__ == "__main__":

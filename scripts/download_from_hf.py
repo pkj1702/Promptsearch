@@ -27,7 +27,18 @@ import sys
 # keep the HF cache off the (full) root disk
 os.environ.setdefault("HF_HOME", "/data/aayushi/hf-cache")
 
-from huggingface_hub import list_repo_files, snapshot_download  # noqa: E402
+# Force ONLINE for this script. Elsewhere in the hardware pipeline HF_HUB_OFFLINE=1
+# is exported so the local-only LeRobot dataset (aayushis196/icon_arm) resolves
+# without hitting the Hub. If that leaks into this shell, snapshot_download can't
+# reach the Hub and, with nothing cached yet, dies with LocalEntryNotFoundError
+# ("check your connection"). A downloader must be online, so override it here.
+os.environ["HF_HUB_OFFLINE"] = "0"
+os.environ["HF_DATASETS_OFFLINE"] = "0"
+os.environ["TRANSFORMERS_OFFLINE"] = "0"
+
+from huggingface_hub import list_repo_files
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 DEFAULT_REPO = "aayushis196/pi05-libero-taco-checkpoints"
 DEFAULT_OUT = "/data/aayushi/checkpoints/pi05_libero_taco"
@@ -39,13 +50,16 @@ def main():
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"HF model repo. Default {DEFAULT_REPO}.")
     ap.add_argument("--out", default=DEFAULT_OUT, help=f"local dir to download into. Default {DEFAULT_OUT}.")
     ap.add_argument("--list", action="store_true", help="list available run names (with step dirs) and exit")
-    ap.add_argument("--params-only", action="store_true",
-                    help="fetch only <run>/<step>/params (skip assets/pngs/hparams) — smallest download")
+    ap.add_argument(
+        "--params-only",
+        action="store_true",
+        help="fetch only <run>/<step>/params (skip assets/pngs/hparams) — smallest download",
+    )
     args = ap.parse_args()
 
     try:
         files = list_repo_files(args.repo, repo_type="model")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         sys.exit(f"could not list repo '{args.repo}': {e}")
 
     if args.list:
@@ -69,8 +83,8 @@ def main():
     # build allow-patterns; fnmatch '*' spans '/', and the trailing '/' anchors the exact name
     # so a prefix like 'pi05_taco_qkv_task3' won't also grab 'pi05_taco_qkv_task3_seed7...'.
     patterns: list[str] = []
-    for n in args.names:
-        n = n.strip("/")
+    for raw_name in args.names:
+        n = raw_name.strip("/")
         if args.params_only:
             patterns += [f"{n}/params/*", f"{n}/*/params/*"]
         else:
@@ -82,11 +96,30 @@ def main():
         if top not in present:
             print(f"[warn] '{top}' not found in {args.repo} (use --list)")
 
-    print(f"Downloading {args.names} from {args.repo} -> {args.out}")
-    snapshot_download(
-        repo_id=args.repo, repo_type="model",
-        allow_patterns=patterns, local_dir=args.out,
-    )
+    print(f"Downloading {args.names} from {args.repo} -> {args.out}  (HF_HOME={os.environ['HF_HOME']})")
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        try:
+            snapshot_download(
+                repo_id=args.repo,
+                repo_type="model",
+                allow_patterns=patterns,
+                local_dir=args.out,
+                max_workers=4,
+            )
+            break
+        except LocalEntryNotFoundError as e:
+            if attempt < attempts:
+                print(f"[retry {attempt}/{attempts - 1}] Hub HEAD/download failed, retrying: {e}")
+                continue
+            sys.exit(
+                "\nDownload failed: could not reach the Hub and the files are not cached.\n"
+                "  - This script forces HF_HUB_OFFLINE=0, so a leaked offline flag is not the cause here.\n"
+                f"  - Check the network on this machine and that HF_HOME ({os.environ['HF_HOME']}) is writable.\n"
+                f"  - Confirm the repo/name exists and is accessible: `huggingface-cli repo info {args.repo}` "
+                "(a private repo needs `huggingface-cli login`).\n"
+                f"  ({e})"
+            )
     print("\nDone. Downloaded checkpoints:")
     for n in args.names:
         p = pathlib.Path(args.out) / n.strip("/")

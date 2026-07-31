@@ -24,6 +24,13 @@ class Task:
     instruction: str
     split: str
     num_episodes: int
+    # If True, the converter zeros this task's rotation dims (state rotvec + action
+    # rotation delta). Set it for tasks that hold the wrist FIXED: their rotation is
+    # ~0 with ~1e-5 spread, and if that were the only rotation in the dataset,
+    # quantile norm would amplify the jitter into huge targets (see convert's
+    # Args.zero_rotation). Leave False for tasks that genuinely rotate the wrist.
+    # It is per-task on purpose: a dataset can mix fixed-wrist and rotating tasks.
+    zero_rotation: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -35,12 +42,18 @@ class Task:
 # ---------------------------------------------------------------------------
 TASKS: tuple[Task, ...] = (
     # --- pretrain: the distribution the TACO drift penalty protects ---
-    Task("pick_bird_into_bin", "pick up the red bird and place it in the black bin", PRETRAIN, 50),
-    Task("pick_2birds_into_bin", "pick up the red and the green bird and place it on the black bin",PRETRAIN, 50),
-    Task("put_marker_in_mug", "put the green marker in the  red mug", PRETRAIN, 50),
-    Task("put_marker_in_bowl", "put the green marker in the grey bowl", PRETRAIN, 50),
-    Task("open_top_drawer", "open the top drawer of the cabinet", PRETRAIN, 50),
-     # --- finetune: the held-out new task(s) ---
+    Task("pick_bird_into_bin", "pick up the red bird and place it in the black bin", PRETRAIN, 50, zero_rotation=True),
+    Task(
+        "pick_2birds_into_bin",
+        "pick up the red and the green bird and place it on the black bin",
+        PRETRAIN,
+        50,
+        zero_rotation=True,
+    ),
+    Task("put_eraser_in_mug", "put the green eraser in the red mug", PRETRAIN, 50),  # rotates the wrist
+    Task("put_eraser_in_bowl", "put the green eraser in the grey bowl", PRETRAIN, 50),  # rotates the wrist
+    Task("open_top_drawer", "open the top drawer of the cabinet", PRETRAIN, 50),  # rotates the wrist
+    # --- finetune: the held-out new task(s) ---
     Task("move_apple_to_center", "move the red apple to the center of the table", FINETUNE, 50),
     Task("wipe_table_with_cloth", "wipe the table with the white cloth", FINETUNE, 50),
     Task("put_cloth_into_bin", "put the white cloth into the black bin", FINETUNE, 50),

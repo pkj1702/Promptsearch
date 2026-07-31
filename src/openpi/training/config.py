@@ -624,8 +624,8 @@ class TrainConfig:
 ICON_ARM_PRETRAIN_INSTRUCTIONS = (
     "pick up the red bird and place it in the black bin",
     "pick up the red and the green bird and place it on the black bin",
-    "put the green marker in the  red mug",
-    "put the green marker in the grey bowl",
+    "put the green eraser in the red mug",
+    "put the green eraser in the grey bowl",
     "open the top drawer of the cabinet",
 )
 ICON_ARM_FINETUNE_INSTRUCTIONS = (
