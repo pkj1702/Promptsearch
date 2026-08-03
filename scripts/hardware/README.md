@@ -351,10 +351,23 @@ uv run scripts/hardware/serve_hardware_single.py \
   --checkpoint checkpoints/icon_single_bird_iter10k/9999 \
   --task pick_bird_into_bin --port 8000
 
+# for multi-task policy
+uv run scripts/hardware/serve_hardware_single.py   --checkpoint checkpoints/icon_pretrain_3task/14999   --task pick_2birds_into_bin --asset-id aayushis196/icon_arm --port 8000
+
 # terminal B -- ROS venv, arm powered, cameras up, e-stop in hand
 source ~/venvs/pi05_taco/bin/activate
 python scripts/hardware/deploy_node.py --host localhost --port 8000 \
   --task pick_bird_into_bin --replan-steps 5
+
+# to increase the speed of policy
+python scripts/hardware/deploy_node.py --host localhost --port 8000 \
+  --task pick_bird_into_bin --replan-steps 5 \
+  --speed 150 --acc 1000
+
+# to increase the max policy steps for long horizon task
+python scripts/hardware/deploy_node.py --host localhost --port 8000 \
+  --task pick_bird_into_bin --replan-steps 5 \
+  --max-steps 800
 ```
 
 Expect two things on a first run, both normal: the **first inference pauses ~9 s** while

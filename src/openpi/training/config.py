@@ -626,10 +626,10 @@ ICON_ARM_PRETRAIN_INSTRUCTIONS = (
     "pick up the red and the green bird and place it on the black bin",
     "put the green eraser in the red mug",
     "put the green eraser in the grey bowl",
-    "open the top drawer of the cabinet",
+    "move the red mug to the left of the bowl",
 )
 ICON_ARM_FINETUNE_INSTRUCTIONS = (
-    "move the red apple to the center of the table",
+    "open the bottom drawer of the cabinet",
     "wipe the table with the white cloth",
     "put the white cloth into the black bin",
 )

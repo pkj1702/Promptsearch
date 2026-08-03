@@ -103,14 +103,22 @@ def main():
     for n in names:
         for step_dir in sorted(p for p in (out / n).rglob("params") if p.is_dir()):
             ckpt = step_dir.parent
-            stats = list(ckpt.glob("assets/*/norm_stats.json"))
+            # rglob, not glob: asset_id may itself contain a "/" (it defaults to the
+            # repo_id when a config does not override it, e.g. "aayushis196/icon_arm"
+            # -> assets/aayushis196/icon_arm/norm_stats.json), so the depth varies.
+            stats = list((ckpt / "assets").rglob("norm_stats.json"))
             if stats:
-                asset_id = stats[0].parent.name
+                asset_id = stats[0].parent.relative_to(ckpt / "assets").as_posix()
                 print(f"  OK  {ckpt}   (asset_id: {asset_id})")
-                print(f"      uv run scripts/hardware/serve_hardware_single.py --checkpoint {ckpt} --task <task>")
+                cmd = f"      uv run scripts/hardware/serve_hardware_single.py --checkpoint {ckpt} --task <task>"
+                # serve_hardware_single.py defaults to icon_arm_single; anything else
+                # must be passed explicitly or the norm stats will not resolve.
+                if asset_id != "icon_arm_single":
+                    cmd += f" --asset-id {asset_id}"
+                print(cmd)
             else:
                 bad = True
-                print(f"  BAD {ckpt} -- no assets/<asset_id>/norm_stats.json, cannot be served")
+                print(f"  BAD {ckpt} -- no assets/**/norm_stats.json, cannot be served")
         if not (out / n).exists():
             bad = True
             print(f"  BAD {out / n} -- nothing matched")
