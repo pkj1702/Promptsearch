@@ -629,7 +629,7 @@ ICON_ARM_PRETRAIN_INSTRUCTIONS = (
     "move the red mug to the left of the bowl",
 )
 ICON_ARM_FINETUNE_INSTRUCTIONS = (
-    "open the bottom drawer of the cabinet",
+    "pour the coffee beans from the red mug to the grey bowl",
     "wipe the table with the white cloth",
     "put the white cloth into the black bin",
 )

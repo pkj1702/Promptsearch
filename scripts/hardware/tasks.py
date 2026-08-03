@@ -54,7 +54,7 @@ TASKS: tuple[Task, ...] = (
     Task("put_eraser_in_bowl", "put the green eraser in the grey bowl", PRETRAIN, 50),  # rotates the wrist
     Task("move_mug_left", "move the red mug to the left of the bowl", PRETRAIN, 50),  # rotates the wrist
     # --- finetune: the held-out new task(s) ---
-    Task("open_bottom_drawer", "open the bottom drawer of the cabinet", FINETUNE, 50),
+    Task("pour from mug to bowl", "pour the coffee beans from the red mug to the grey bowl", FINETUNE, 50),
     Task("wipe_table_with_cloth", "wipe the table with the white cloth", FINETUNE, 50),
     Task("put_cloth_into_bin", "put the white cloth into the black bin", FINETUNE, 50),
 )
