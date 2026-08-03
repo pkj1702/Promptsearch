@@ -17,6 +17,7 @@ are both local to it.
 | train | GPU box | **openpi** | `train_hardware_single.py`, `scripts/compute_norm_stats.py`, the TACO drivers |
 | serve | robot PC | **openpi** | `serve_hardware_single.py` |
 | deploy | robot PC | **ROS** + `openpi-client` | `deploy_node.py` |
+| push/pull checkpoints | GPU box / robot PC | **openpi** | `push_checkpoint_to_hub.py`, `pull_checkpoint_from_hub.py` |
 
 ### The two venvs (their names are confusingly similar — check which you are in)
 
@@ -303,16 +304,25 @@ the robot PC**: the policy server (openpi venv, uses the 4090) and the ROS 2 cli
 machine at rollout time.
 
 ```bash
-# once: fetch the checkpoint trained on the GPU box. HF_HOME must be overridden
-# because download_from_hf.py defaults to a /data path that does not exist here.
-HF_HOME=~/hf-cache uv run python scripts/download_from_hf.py <exp-name>/<step> \
-  --repo aayushis196/pi05-icon-arm --out ./checkpoints/
+# once: fetch a checkpoint trained on the GPU box (openpi venv). Names are
+# <exp>/<step>, matching how push_checkpoint_to_hub.py stores them.
+uv run python scripts/hardware/pull_checkpoint_from_hub.py --list
+uv run python scripts/hardware/pull_checkpoint_from_hub.py icon_pretrain_3task/14999
 
 # once: the thin client in the ROS venv -- numpy/msgpack/websockets only, no jax
 # or torch, and it respects the numpy<2 cv_bridge pin.
 source ~/venvs/pi05_taco/bin/activate
 pip install -e packages/openpi-client
 ```
+
+Use `pull_checkpoint_from_hub.py`, not the older `scripts/download_from_hf.py` — that
+one defaults to the LIBERO repo and a `/data` cache path that does not exist on the
+robot PC, so it needs `HF_HOME` overridden and still writes somewhere unhelpful. The
+hardware puller defaults to `aayushis196/pi05-icon-arm` and `./checkpoints`, and after
+downloading it checks the checkpoint has `params/` **and**
+`assets/<asset_id>/norm_stats.json`, printing the matching `serve_hardware_single.py`
+command. A checkpoint without those norm stats cannot be served, and you do not want to
+discover that standing at the arm.
 
 **Do the open-loop [`replay_actions.py`](replay_actions.py) gate first** (step 4), before
 any policy. It proves the action space round-trips on the arm independently of whether

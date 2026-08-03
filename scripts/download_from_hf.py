@@ -1,4 +1,10 @@
-"""Download pi0.5 TACO checkpoints from a HF model repo BY CHECKPOINT (run) NAME.
+"""Download pi0.5 LIBERO TACO checkpoints from a HF model repo BY CHECKPOINT (run) NAME.
+
+For ICON xArm *hardware* checkpoints use
+``scripts/hardware/pull_checkpoint_from_hub.py`` instead: this script's defaults point
+at the LIBERO repo and a ``/data`` cache/output path that does not exist on the robot
+PC, and it does not check that a downloaded checkpoint carries the norm stats serving
+needs.
 
 Repo layout (produced by scripts/upload_to_hf.py):
     <run>/<step>/params , <run>/<step>/assets , <run>/hparams.json , <run>/*.png
