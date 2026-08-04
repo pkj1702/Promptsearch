@@ -15,6 +15,16 @@ import dataclasses
 PRETRAIN = "pretrain"
 FINETUNE = "finetune"
 
+# Wrist "home" orientation as an axis-angle (rotvec), in the robot base frame. The
+# state's orientation is encoded RELATIVE to this (rotvec of R_home^-1 @ R_current),
+# not absolutely: this arm parks the wrist at angle ~pi, exactly where absolute
+# axis-angle flips sign (+pi*n vs -pi*n), which is noise as a model input. Referencing
+# to home keeps the encoding near 0 -- like LIBERO's resting pose -- so it never hits
+# the flip (measured max rotation from home is 2.09 rad, a 60 deg margin to pi).
+# Computed as the mean wrist orientation of the fixed-wrist bird tasks. It MUST be
+# identical in the converter and deploy_node, so both import it from here.
+R_HOME_ROTVEC = (3.1384, 0.0241, 0.0008)
+
 
 @dataclasses.dataclass(frozen=True)
 class Task:
@@ -24,12 +34,11 @@ class Task:
     instruction: str
     split: str
     num_episodes: int
-    # If True, the converter zeros this task's rotation dims (state rotvec + action
-    # rotation delta). Set it for tasks that hold the wrist FIXED: their rotation is
-    # ~0 with ~1e-5 spread, and if that were the only rotation in the dataset,
-    # quantile norm would amplify the jitter into huge targets (see convert's
-    # Args.zero_rotation). Leave False for tasks that genuinely rotate the wrist.
-    # It is per-task on purpose: a dataset can mix fixed-wrist and rotating tasks.
+    # If True, the converter zeros this task's rotation-delta ACTION dims. Set it for
+    # tasks that hold the wrist FIXED if you want to force zero rotation rather than let
+    # the policy learn ~0 from the demos. Left False everywhere by default so the policy
+    # infers rotation per-task. The STATE orientation is always the real (relative-to-
+    # home) rotvec regardless of this flag -- see build_state_actions and R_HOME_ROTVEC.
     zero_rotation: bool = False
 
 
@@ -42,19 +51,16 @@ class Task:
 # ---------------------------------------------------------------------------
 TASKS: tuple[Task, ...] = (
     # --- pretrain: the distribution the TACO drift penalty protects ---
-    Task("pick_bird_into_bin", "pick up the red bird and place it in the black bin", PRETRAIN, 50, zero_rotation=True),
-    Task(
-        "pick_2birds_into_bin",
-        "pick up the red and the green bird and place it on the black bin",
-        PRETRAIN,
-        50,
-        zero_rotation=True,
-    ),
-    Task("put_eraser_in_mug", "put the green eraser in the red mug", PRETRAIN, 50),  # rotates the wrist
-    Task("put_eraser_in_bowl", "put the green eraser in the grey bowl", PRETRAIN, 50),  # rotates the wrist
+    # zero_rotation left False everywhere: the policy infers per-task from the demos
+    # whether to rotate (birds ~0, eraser/drawer real). State rotvec is zeroed for all
+    # regardless (pi-flip), so this only controls the action rotation.
+    Task("pick_bird_into_bin", "pick up the red bird and place it in the black bin", PRETRAIN, 50),
+    Task("pick_2birds_into_bin", "pick up the red and the green bird and place it on the black bin", PRETRAIN, 50),
+    Task("put_eraser_in_mug", "put the green eraser in the red mug", PRETRAIN, 50),
+    Task("put_eraser_in_bowl", "put the green eraser in the grey bowl", PRETRAIN, 50),
     Task("move_mug_left", "move the red mug to the left of the bowl", PRETRAIN, 50),  # rotates the wrist
     # --- finetune: the held-out new task(s) ---
-    Task("pour from mug to bowl", "pour the coffee beans from the red mug to the grey bowl", FINETUNE, 50),
+    Task("pour_from_mug_to_bowl", "pour the coffee beans from the red mug to the grey bowl", FINETUNE, 50),
     Task("wipe_table_with_cloth", "wipe the table with the white cloth", FINETUNE, 50),
     Task("put_cloth_into_bin", "put the white cloth into the black bin", FINETUNE, 50),
 )

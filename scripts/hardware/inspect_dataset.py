@@ -19,13 +19,21 @@ Usage:
 """
 
 import dataclasses
+import os
 import pathlib
+import sys
 
 import cv2
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 import numpy as np
 from scipy.spatial.transform import Rotation
 import tyro
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tasks as task_registry
+
+# State orientation is a rotvec RELATIVE to home; lift to absolute for the check.
+R_HOME = Rotation.from_rotvec(task_registry.R_HOME_ROTVEC)
 
 
 @dataclasses.dataclass
@@ -69,14 +77,16 @@ def main(args: Args) -> None:
     print(f"prompt: {task!r}")
 
     # --- check 1: integrate the actions back into a trajectory ---------------
+    # State orientation is relative to home; lift to absolute (R_home @ R_rel) so the
+    # absolute-frame action deltas compose correctly.
     pos = states[0, 0:3].copy()
-    rot = Rotation.from_rotvec(states[0, 3:6])
+    rot = R_HOME * Rotation.from_rotvec(states[0, 3:6])
     pos_err, rot_err = [], []
     for t in range(len(frames) - 1):
         pos = pos + actions[t, 0:3]
         rot = Rotation.from_rotvec(actions[t, 3:6]) * rot  # world-frame: dR @ R_cur
         pos_err.append(np.linalg.norm(pos - states[t + 1, 0:3]))
-        rot_err.append((rot * Rotation.from_rotvec(states[t + 1, 3:6]).inv()).magnitude())
+        rot_err.append((rot * (R_HOME * Rotation.from_rotvec(states[t + 1, 3:6])).inv()).magnitude())
 
     pos_err, rot_err = np.array(pos_err), np.array(rot_err)
     print("\naction integration (should be ~0):")

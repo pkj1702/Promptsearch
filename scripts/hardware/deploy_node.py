@@ -10,9 +10,12 @@ and same safety gates, but the actions come from the policy instead of a recorde
 episode. The action space is identical, so the same executor applies.
 
 Three things must match training exactly, or the policy sees garbage:
-  * State rotvec is sent as ZERO. Training zeroed rotation (fixed wrist), so the
-    saved norm stats have zero span there; a real rotvec would normalize to a huge
-    input. The arm's orientation is held fixed on execution.
+  * State orientation is the real wrist orientation as a rotvec RELATIVE to home
+    (rotvec of R_home^-1 @ R_current), the same encoding the converter uses -- imported
+    from tasks.R_HOME_ROTVEC so it cannot drift. Absolute rotvec is not sent: it flips
+    sign near angle pi, where this wrist parks. The policy commands rotation via the
+    action deltas, which the executor applies (R_cmd = dR @ R_cur) -- so a task the
+    policy learned to rotate does rotate, one it didn't stays put.
   * Images are camera_top -> image, camera_wrist -> wrist_image, resized 640x480 ->
     224 with resize_with_pad (the same op the converter used).
   * Gripper is raw xarm units in both the state and the (absolute) action.
@@ -27,6 +30,8 @@ Usage (arm powered, cameras up, e-stop in hand):
 
 import argparse
 import copy
+import os
+import sys
 import time
 
 import cv2
@@ -36,6 +41,7 @@ from openpi_client import image_tools
 from openpi_client import websocket_client_policy
 import rclpy
 from rclpy.node import Node
+from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import Image
 from xarm_msgs.msg import RobotMsg
 from xarm_msgs.srv import GetFloat32
@@ -46,8 +52,12 @@ from xarm_msgs.srv import SetFloat32
 from xarm_msgs.srv import SetInt16
 from xarm_msgs.srv import SetInt16ById
 
-# Instruction lookup without importing tasks.py (keeps this node openpi-free); the
-# server already carries a default prompt, so --task here is optional documentation.
+# tasks.py is pure stdlib -- import it for R_HOME_ROTVEC so the state orientation
+# encoding is guaranteed identical to the converter's (the ONE thing that must match).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tasks as task_registry  # noqa: E402
+
+R_HOME = Rotation.from_rotvec(task_registry.R_HOME_ROTVEC)
 GRIPPER_MIN = 0.0
 GRIPPER_MAX = 850.0
 
@@ -160,7 +170,8 @@ class DeployNode(Node):
     def get_observation(self, prompt):
         """Block until fresh camera + pose + gripper, then build the policy obs.
 
-        State rotvec is zeroed to match training; the arm's orientation is fixed.
+        State orientation is the real wrist orientation encoded RELATIVE to home
+        (rotvec of R_home^-1 @ R_current) -- the same encoding the converter uses.
         """
         while rclpy.ok() and (
             self.top_img is None or self.wrist_img is None or self.pose is None or self._gripper is None
@@ -173,7 +184,8 @@ class DeployNode(Node):
 
         img = image_tools.convert_to_uint8(image_tools.resize_with_pad(top, 224, 224))
         wrist_img = image_tools.convert_to_uint8(image_tools.resize_with_pad(wrist, 224, 224))
-        state = np.array([pose[0], pose[1], pose[2], 0.0, 0.0, 0.0, gripper], dtype=np.float32)
+        rel_rotvec = (R_HOME.inv() * Rotation.from_euler("xyz", pose[3:6])).as_rotvec()
+        state = np.array([pose[0], pose[1], pose[2], *rel_rotvec, gripper], dtype=np.float32)
         obs = {
             "observation/image": img,
             "observation/wrist_image": wrist_img,
@@ -188,6 +200,9 @@ def check_target(target_xyz, action_step, args):
     step = np.linalg.norm(action_step[0:3])
     if step > args.max_step_mm:
         return f"action step {step:.1f} mm exceeds --max-step-mm {args.max_step_mm}"
+    rot_step = np.linalg.norm(action_step[3:6])
+    if rot_step > args.max_step_rad:
+        return f"rotation step {rot_step:.3f} rad exceeds --max-step-rad {args.max_step_rad}"
     lo, hi = np.array(args.workspace_min), np.array(args.workspace_max)
     if (target_xyz < lo).any() or (target_xyz > hi).any():
         return f"target {np.round(target_xyz, 1)} outside --workspace-min/--workspace-max"
@@ -215,6 +230,7 @@ def parse_args():
     p.add_argument("--speed", type=float, default=50.0, help="Cartesian speed, mm/s")
     p.add_argument("--acc", type=float, default=500.0)
     p.add_argument("--max-step-mm", type=float, default=50.0, help="abort if a single commanded step is larger")
+    p.add_argument("--max-step-rad", type=float, default=0.5, help="abort if a single rotation step is larger")
     p.add_argument("--workspace-min", type=float, nargs=3, default=[100.0, -500.0, 0.0], metavar=("X", "Y", "Z"))
     p.add_argument("--workspace-max", type=float, nargs=3, default=[700.0, 500.0, 700.0], metavar=("X", "Y", "Z"))
     return p.parse_args()
@@ -230,11 +246,8 @@ def main():
     node.get_logger().info(f"connected to ws://{args.host}:{args.port}; prompt={prompt!r}")
 
     try:
-        # Capture the fixed orientation once -- the task never rotates the wrist.
         while rclpy.ok() and node.pose is None:
             rclpy.spin_once(node, timeout_sec=0.1)
-        fixed_rpy = node.pose[3:6].copy()
-        node.get_logger().info(f"fixed orientation (rpy): {np.round(fixed_rpy, 4)}")
 
         node.enable()
         if not confirm("Start closed-loop policy execution on the arm?"):
@@ -248,16 +261,22 @@ def main():
             if len(action_chunk) < args.replan_steps:
                 node.get_logger().warn(f"chunk {len(action_chunk)} < replan {args.replan_steps}; executing all")
 
-            # Integrate translation deltas from the CURRENT pose; rotation is fixed,
-            # gripper is absolute. Re-anchoring each replan keeps it closed-loop.
+            # Integrate translation AND rotation from the CURRENT pose. The POLICY
+            # decides how much to rotate (0 for tasks it learned don't rotate, real for
+            # ones that do); the executor just applies it. Rotation deltas are
+            # world-frame (R_cmd = dR @ R_cur), matching the converter and
+            # replay_actions.py. Gripper is absolute. Re-anchoring each replan keeps it
+            # closed-loop.
             target_xyz = pose[0:3].copy()
+            rot = Rotation.from_euler("xyz", pose[3:6])
             for a in action_chunk[: args.replan_steps]:
                 target_xyz = target_xyz + a[0:3]
+                rot = Rotation.from_rotvec(a[3:6]) * rot
                 err = check_target(target_xyz, a, args)
                 if err is not None:
                     node.get_logger().error(f"SAFETY STOP: {err}")
                     return
-                node.move_pose([*target_xyz, *fixed_rpy], speed=args.speed, acc=args.acc)
+                node.move_pose([*target_xyz, *rot.as_euler("xyz")], speed=args.speed, acc=args.acc)
                 node.move_gripper(a[6])
                 executed += 1
                 if executed % 10 == 0:

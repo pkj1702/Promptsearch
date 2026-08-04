@@ -94,8 +94,16 @@ def main():
             x += tile.shape[1]
 
         elapsed = (int(timestamps_ns[i]) - t0) / 1e9
-        cv2.putText(canvas, f"t={elapsed:6.2f}s  frame {i + 1}/{n}", (12, target_h - 18),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(
+            canvas,
+            f"t={elapsed:6.2f}s  frame {i + 1}/{n}",
+            (12, target_h - 18),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
         writer.write(canvas)
 
     writer.release()

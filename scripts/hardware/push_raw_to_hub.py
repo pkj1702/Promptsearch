@@ -34,8 +34,11 @@ from huggingface_hub import HfApi
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--expect-user", required=True, help="abort if the logged-in HF user != this")
-    p.add_argument("--raw-root", default=os.environ.get("ICON_RAW_ROOT", os.path.expanduser("~/icon_arm_data/raw")),
-                    help="root of the recorder output: <raw-root>/<split>/<task>/rollout_*/")
+    p.add_argument(
+        "--raw-root",
+        default=os.environ.get("ICON_RAW_ROOT", os.path.expanduser("~/icon_arm_data/raw")),
+        help="root of the recorder output: <raw-root>/<split>/<task>/rollout_*/",
+    )
     p.add_argument("--repo", default="aayushis196/icon_arm-raw", help="HF dataset repo for the raw recordings")
     vis = p.add_mutually_exclusive_group()
     vis.add_argument("--private", dest="private", action="store_true", default=True)
@@ -57,8 +60,10 @@ def main():
         sys.exit(f"ABORT: not logged in to HF ({e}). Run `huggingface-cli login` with YOUR write token.")
     print(f"Logged-in HF user: {who}")
     if who != args.expect_user:
-        sys.exit(f"ABORT: logged-in '{who}' != --expect-user '{args.expect_user}'. "
-                  f"Run `huggingface-cli login` with YOUR token first.")
+        sys.exit(
+            f"ABORT: logged-in '{who}' != --expect-user '{args.expect_user}'. "
+            f"Run `huggingface-cli login` with YOUR token first."
+        )
 
     local_files = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
     if not local_files:
@@ -73,8 +78,10 @@ def main():
     new_files = local_files - existing
 
     total_mb = sum((root / f).stat().st_size for f in local_files) // 1_000_000
-    print(f"{root}: {len(local_files)} files ({total_mb} MB), {len(new_files)} new -> "
-          f"{args.repo}  (private={args.private})")
+    print(
+        f"{root}: {len(local_files)} files ({total_mb} MB), {len(new_files)} new -> "
+        f"{args.repo}  (private={args.private})"
+    )
     if not new_files:
         print("nothing new -- skipping upload")
         return
@@ -84,8 +91,10 @@ def main():
 
     api.create_repo(args.repo, repo_type="dataset", private=args.private, exist_ok=True)
     api.upload_folder(
-        repo_id=args.repo, repo_type="dataset",
-        folder_path=str(root), path_in_repo=".",
+        repo_id=args.repo,
+        repo_type="dataset",
+        folder_path=str(root),
+        path_in_repo=".",
         commit_message=f"add {len(new_files)} file(s)",
     )
     print("DONE.")

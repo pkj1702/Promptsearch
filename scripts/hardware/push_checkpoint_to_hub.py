@@ -19,9 +19,9 @@ Aborts unless the logged-in HF user == --expect-user, same as push_raw_to_hub.py
 
 Usage:
     uv run huggingface-cli login      # with YOUR write token first
-    python scripts/hardware/push_checkpoint_to_hub.py --expect-user aayushis196 \\
+    python scripts/hardware/push_checkpoint_to_hub.py --expect-user aayushis196 \
         --checkpoint checkpoints/pi05_icon_arm_single/icon_single_bird/5000 --dry-run
-    python scripts/hardware/push_checkpoint_to_hub.py --expect-user aayushis196 \\
+    python scripts/hardware/push_checkpoint_to_hub.py --expect-user aayushis196 \
         --checkpoint checkpoints/pi05_icon_arm_single/icon_single_bird/5000
 """
 
@@ -63,8 +63,10 @@ def main():
             f"Point --checkpoint at a <step> dir, e.g. .../icon_single_bird/5000"
         )
 
-    # Serving needs the norm stats that live under assets/.
-    assets = list(ckpt.glob("assets/*/norm_stats.json"))
+    # Serving needs the norm stats that live under assets/<asset_id>/. asset_id may be a
+    # repo-id ("aayushis196/icon_arm"), so it can span more than one path component --
+    # search recursively rather than assuming a single level.
+    assets = sorted((ckpt / "assets").rglob("norm_stats.json"))
     if not assets:
         sys.exit(
             f"ABORT: no assets/<asset_id>/norm_stats.json under {ckpt}. "

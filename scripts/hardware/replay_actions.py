@@ -33,12 +33,18 @@ the e-stop regardless -- the start pose may be far from where the arm is now.
 """
 
 import argparse
+import os
 import sys
 import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tasks as task_registry
+
+# The dataset state orientation is a rotvec RELATIVE to home; recover absolute with this.
+R_HOME = Rotation.from_rotvec(task_registry.R_HOME_ROTVEC)
 GRIPPER_MIN = 0.0
 GRIPPER_MAX = 850.0
 
@@ -46,12 +52,13 @@ GRIPPER_MAX = 850.0
 def integrate(state0: np.ndarray, actions: np.ndarray) -> np.ndarray:
     """Actions -> absolute [x, y, z, roll, pitch, yaw] waypoints, mm and rad.
 
-    Must mirror convert_hw_to_lerobot.build_state_actions exactly: translation
-    adds, rotation composes in the WORLD frame (``R_cmd = dR @ R_cur``), and the
-    gripper is already absolute.
+    Must mirror convert_hw_to_lerobot.build_state_actions exactly: translation adds,
+    rotation composes in the WORLD frame (``R_cmd = dR @ R_cur``), gripper is absolute.
+    The stored state orientation is relative to home, so the absolute start is
+    ``R_home @ R_rel``.
     """
     pos = state0[0:3].astype(np.float64).copy()
-    rot = Rotation.from_rotvec(state0[3:6])
+    rot = R_HOME * Rotation.from_rotvec(state0[3:6])
 
     waypoints = []
     for action in actions:
@@ -96,7 +103,8 @@ def compare_to_reference(waypoints: np.ndarray, states: np.ndarray) -> None:
     """The integrated trajectory should match the recorded states it came from."""
     n = min(len(waypoints), len(states) - 1)
     pos_err = np.linalg.norm(waypoints[:n, 0:3] - states[1 : n + 1, 0:3], axis=1)
-    ref_rot = Rotation.from_rotvec(states[1 : n + 1, 3:6])
+    # states orientation is relative to home; lift to absolute to compare with waypoints.
+    ref_rot = R_HOME * Rotation.from_rotvec(states[1 : n + 1, 3:6])
     cmd_rot = Rotation.from_euler("xyz", waypoints[:n, 3:6])
     rot_err = (cmd_rot * ref_rot.inv()).magnitude()
     print(f"vs recorded  : translation max {pos_err.max():.4e} mm, rotation max {rot_err.max():.4e} rad")

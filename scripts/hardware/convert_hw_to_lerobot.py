@@ -50,6 +50,9 @@ from openpi.shared import image_tools
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import tasks as task_registry
 
+# Wrist home orientation for the relative-orientation state encoding (see tasks.py).
+_R_HOME = Rotation.from_rotvec(task_registry.R_HOME_ROTVEC)
+
 # Raw camera name -> LeRobot feature name. The feature names are what
 # IconArmInputs maps onto base_0_rgb / left_wrist_0_rgb.
 CAMERA_TO_FEATURE = {
@@ -107,17 +110,25 @@ def build_state_actions(raw_state: np.ndarray, *, zero_rotation: bool = False) -
     """Raw (T, 7) [xyz mm, rpy rad, gripper] -> state (T-1, 7) and actions (T-1, 7).
 
     The final frame is dropped: it has no successor, so no action is defined for it.
-    If ``zero_rotation``, the rotvec state and rotation-delta action dims are set to
-    zero -- see Args.zero_rotation for why.
+    The state rotvec is always zeroed (see below). ``zero_rotation`` additionally zeros
+    the rotation-delta ACTION dims -- set it per-task (Task.zero_rotation) for fixed-wrist
+    tasks whose rotation delta is jitter; leave it off for tasks that truly rotate.
     """
     xyz = raw_state[:, 0:3]
     rot = Rotation.from_euler("xyz", raw_state[:, 3:6])  # lowercase = extrinsic RPY
     gripper = raw_state[:, 6]
 
-    rotvec = rot.as_rotvec()
-    d_rot = (rot[1:] * rot[:-1].inv()).as_rotvec()  # world-frame delta
+    # State orientation is the REAL wrist orientation as an axis-angle (rotvec), like
+    # LIBERO -- but expressed RELATIVE to home (rotvec of R_home^-1 @ R_current), not
+    # absolutely. This arm parks the wrist at angle ~pi, where absolute axis-angle flips
+    # sign; referencing to home keeps it near 0 (max 2.09 rad here), off the flip. See
+    # tasks.R_HOME_ROTVEC.
+    rotvec = (_R_HOME.inv() * rot).as_rotvec()
+
+    # Action rotation delta (world frame). Real by default so the policy learns per-task
+    # whether to rotate; zero_rotation forces it to zero for a fixed-wrist task.
+    d_rot = (rot[1:] * rot[:-1].inv()).as_rotvec()
     if zero_rotation:
-        rotvec = np.zeros_like(rotvec)
         d_rot = np.zeros_like(d_rot)
 
     state = np.concatenate([xyz, rotvec, gripper[:, None]], axis=1)
@@ -265,6 +276,8 @@ def main(args: Args) -> None:
         json.dumps(
             {
                 "state_layout": ["x_mm", "y_mm", "z_mm", "rotvec_x", "rotvec_y", "rotvec_z", "gripper_raw"],
+                "state_rotvec_frame": "relative to home (rotvec of R_home^-1 @ R_current)",
+                "home_rotvec": list(task_registry.R_HOME_ROTVEC),
                 "action_layout": ["dx_mm", "dy_mm", "dz_mm", "d_rotvec_x", "d_rotvec_y", "d_rotvec_z", "gripper_raw"],
                 "action_is_delta": [True] * 6 + [False],
                 "rotation_delta_frame": "world (R_cmd = dR @ R_cur)",

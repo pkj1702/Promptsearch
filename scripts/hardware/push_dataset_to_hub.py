@@ -30,8 +30,11 @@ from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--expect-user", required=True, help="abort if the logged-in HF user != this")
-    p.add_argument("--repo-name", default="aayushis196/icon_arm",
-                    help="dataset repo id -- must match convert_hw_to_lerobot.py's --repo-name")
+    p.add_argument(
+        "--repo-name",
+        default="aayushis196/icon_arm",
+        help="dataset repo id -- must match convert_hw_to_lerobot.py's --repo-name",
+    )
     vis = p.add_mutually_exclusive_group()
     vis.add_argument("--private", dest="private", action="store_true", default=True)
     vis.add_argument("--public", dest="private", action="store_false")
@@ -49,12 +52,16 @@ def main():
         sys.exit(f"ABORT: not logged in to HF ({e}). Run `huggingface-cli login` with YOUR write token.")
     print(f"Logged-in HF user: {who}")
     if who != args.expect_user:
-        sys.exit(f"ABORT: logged-in '{who}' != --expect-user '{args.expect_user}'. "
-                  f"Run `huggingface-cli login` with YOUR token first.")
+        sys.exit(
+            f"ABORT: logged-in '{who}' != --expect-user '{args.expect_user}'. "
+            f"Run `huggingface-cli login` with YOUR token first."
+        )
 
     dataset = LeRobotDataset(args.repo_name)
-    print(f"{args.repo_name}: {dataset.num_episodes} episode(s), {dataset.num_frames} frames "
-          f"-> {args.repo_name}  (private={args.private})")
+    print(
+        f"{args.repo_name}: {dataset.num_episodes} episode(s), {dataset.num_frames} frames "
+        f"-> {args.repo_name}  (private={args.private})"
+    )
     if args.dry_run:
         print("\n--dry-run: nothing uploaded.")
         return
