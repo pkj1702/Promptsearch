@@ -30,7 +30,9 @@ Usage (arm powered, cameras up, e-stop in hand):
 
 import argparse
 import copy
+import json
 import os
+import re
 import sys
 import time
 
@@ -233,7 +235,69 @@ def parse_args():
     p.add_argument("--max-step-rad", type=float, default=0.5, help="abort if a single rotation step is larger")
     p.add_argument("--workspace-min", type=float, nargs=3, default=[100.0, -500.0, 0.0], metavar=("X", "Y", "Z"))
     p.add_argument("--workspace-max", type=float, nargs=3, default=[700.0, 500.0, 700.0], metavar=("X", "Y", "Z"))
+    p.add_argument(
+        "--save-dir",
+        default="",
+        help="record the rollout under <save-dir>/<task>/rollout_NNN/ (default: off). "
+        "Written in record_node_openpi.py's npz schema, so view_rollout.py renders it.",
+    )
     return p.parse_args()
+
+
+def save_rollout(save_dir: str, task: str, prompt: str, rec: dict, args) -> str | None:
+    """Write a policy rollout in record_node_openpi.py's npz schema.
+
+    Same keys as a teleop demo (state / timestamps_ns / camera_*), so view_rollout.py
+    and any analysis written for demos work unchanged and the two are comparable.
+    Adds `actions` (what the policy asked for) and `commanded` (the pose actually sent),
+    which a demo has no equivalent of and which are what you want when a rollout
+    misbehaves.
+    """
+    if not rec["timestamps_ns"]:
+        print("nothing recorded -- not saving")
+        return None
+
+    task_dir = os.path.join(os.path.expanduser(save_dir), task or "policy_rollout")
+    os.makedirs(task_dir, exist_ok=True)
+    ids = [int(m.group(1)) for d in os.listdir(task_dir) if (m := re.fullmatch(r"rollout_(\d+)", d))]
+    rollout_dir = os.path.join(task_dir, f"rollout_{(max(ids) + 1 if ids else 0):03d}")
+    os.makedirs(rollout_dir, exist_ok=True)
+
+    payload = {
+        "state": np.array(rec["state"], dtype=np.float64),
+        "actions": np.array(rec["actions"], dtype=np.float64),
+        "commanded": np.array(rec["commanded"], dtype=np.float64),
+        "timestamps_ns": np.array(rec["timestamps_ns"], dtype=np.int64),
+        "camera_top": np.stack(rec["camera_top"]),
+        "camera_wrist": np.stack(rec["camera_wrist"]),
+        "task": task,
+        "instruction": prompt,
+        "source": "policy_rollout",
+    }
+    dt = np.diff(payload["timestamps_ns"]) / 1e9
+    payload["record_hz"] = float(1.0 / dt.mean()) if len(dt) and dt.mean() > 0 else 0.0
+
+    meta = {
+        "task": task,
+        "instruction": prompt,
+        "source": "policy_rollout",
+        "num_frames": int(payload["state"].shape[0]),
+        "effective_hz": payload["record_hz"],
+        "replan_steps": args.replan_steps,
+        "speed": args.speed,
+        "acc": args.acc,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "state_layout": ["x", "y", "z", "roll", "pitch", "yaw", "gripper"],
+        "units": {"pose_xyz": "mm", "pose_rpy": "rad (extrinsic xyz)", "gripper": "raw xarm units"},
+        "note": (
+            "Images are the 224x224 padded frames the POLICY saw, not raw 640x480, and "
+            "repeat within a chunk because observations refresh once per replan."
+        ),
+    }
+    with open(os.path.join(rollout_dir, "meta.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+    np.savez_compressed(os.path.join(rollout_dir, "rollout.npz"), **payload)
+    return rollout_dir
 
 
 def main():
@@ -245,6 +309,14 @@ def main():
     prompt = args.prompt or meta.get("instruction", "") or args.task
     node.get_logger().info(f"connected to ws://{args.host}:{args.port}; prompt={prompt!r}")
 
+    # Accumulators for --save-dir. Appending is a pointer copy (~3 us/step), so this does
+    # not affect execution timing; the stacking and compression happen once at the end.
+    rec = (
+        {k: [] for k in ("timestamps_ns", "state", "actions", "commanded", "camera_top", "camera_wrist")}
+        if args.save_dir
+        else None
+    )
+
     try:
         while rclpy.ok() and node.pose is None:
             rclpy.spin_once(node, timeout_sec=0.1)
@@ -255,8 +327,15 @@ def main():
             return
 
         executed = 0
+        if rec is not None:
+            node.get_logger().info(f"recording rollout -> {args.save_dir}")
         while rclpy.ok() and executed < args.max_steps:
             obs, pose = node.get_observation(prompt)
+            # Snapshot what the policy saw, for --save-dir. Taken here rather than per
+            # step because observations only refresh once per replan.
+            obs_top = obs["observation/image"]
+            obs_wrist = obs["observation/wrist_image"]
+            obs_gripper = float(node._gripper)
             # np.array (not asarray) to COPY: the websocket hands back arrays backed by
             # a read-only msgpack buffer, and scipy's Rotation.from_rotvec rejects those
             # with "buffer source array is read-only".
@@ -279,6 +358,15 @@ def main():
                 if err is not None:
                     node.get_logger().error(f"SAFETY STOP: {err}")
                     return
+                if rec is not None:
+                    rec["timestamps_ns"].append(node.get_clock().now().nanoseconds)
+                    # Raw arm-native [xyz, rpy, gripper], matching a teleop demo's `state`
+                    # -- NOT the relative-rotvec encoding the policy is fed.
+                    rec["state"].append([*pose[0:6], obs_gripper])
+                    rec["actions"].append(list(map(float, a)))
+                    rec["commanded"].append([*target_xyz, *rot.as_euler("xyz"), float(a[6])])
+                    rec["camera_top"].append(obs_top)
+                    rec["camera_wrist"].append(obs_wrist)
                 node.move_pose([*target_xyz, *rot.as_euler("xyz")], speed=args.speed, acc=args.acc)
                 node.move_gripper(a[6])
                 executed += 1
@@ -288,7 +376,18 @@ def main():
                     break
 
         node.get_logger().info(f"done after {executed} steps")
+    except KeyboardInterrupt:
+        print("\nstopped by operator")
     finally:
+        # In finally so a Ctrl-C, a SAFETY STOP or a crash still keeps the rollout --
+        # those are exactly the ones worth looking at afterwards.
+        if rec is not None:
+            try:
+                path = save_rollout(args.save_dir, args.task, prompt, rec, args)
+                if path:
+                    print(f"saved rollout -> {path}")
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] could not save rollout: {e}")
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

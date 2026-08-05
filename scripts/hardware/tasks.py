@@ -62,7 +62,7 @@ TASKS: tuple[Task, ...] = (
     # --- finetune: the held-out new task(s) ---
     Task("put_cake_on_cake_tray", "put the cake on the cake tray", FINETUNE, 50),
     Task("stack_the_blocks", "put the blue blocks on the green block and the red block on top of the blue block", FINETUNE, 50),
-    Task("put_cloth_into_bin", "put the white cloth into the black bin", FINETUNE, 50),
+    Task("remove_lid_and_place_bird", "remove the lid from the bin and place the red bird inside", FINETUNE, 50),
 )
 
 
