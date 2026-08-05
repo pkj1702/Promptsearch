@@ -257,7 +257,10 @@ def main():
         executed = 0
         while rclpy.ok() and executed < args.max_steps:
             obs, pose = node.get_observation(prompt)
-            action_chunk = np.asarray(client.infer(obs)["actions"])  # (H, 7)
+            # np.array (not asarray) to COPY: the websocket hands back arrays backed by
+            # a read-only msgpack buffer, and scipy's Rotation.from_rotvec rejects those
+            # with "buffer source array is read-only".
+            action_chunk = np.array(client.infer(obs)["actions"], dtype=np.float64)  # (H, 7)
             if len(action_chunk) < args.replan_steps:
                 node.get_logger().warn(f"chunk {len(action_chunk)} < replan {args.replan_steps}; executing all")
 

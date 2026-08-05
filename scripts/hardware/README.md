@@ -55,10 +55,25 @@ The Co-Diff venv is not used anywhere in this pipeline.
 The workspace itself comes from [`ICON_Arm/BOOTSTRAP.md`](https://github.com/labicon/ICON_Arm)
 (ROS 2 Humble, `xarm_ros2`, RealSense, SpaceMouse). On top of that:
 
+On this robot PC `~/.bashrc` already sources `/opt/ros/humble/setup.bash` and
+`~/xArm_ws_humble/install/local_setup.bash`, so a new terminal is ready and you only
+need the venv. If you are on a machine where it is not set up:
+
 ```bash
 source /opt/ros/humble/setup.bash
-source ~/xArm_ws/install/setup.bash
+source ~/xArm_ws_humble/install/setup.bash
+```
 
+> **Never source `~/xArm_ws`.** It is an older workspace whose `xarm_msgs` is built for
+> **python3.8**, while this venv is python3.10, so every `xarm_msgs` type fails with
+> `Could not import 'rosidl_typesupport_c' for package 'xarm_msgs'`. ROS overlays are
+> additive and cannot be un-sourced — once a shell has it, sourcing the humble workspace
+> on top does **not** fix it, because the python3.8 copy still wins. Open a fresh
+> terminal instead. `collect.sh` pre-flights this and will tell you.
+
+Then, one-time:
+
+```bash
 # needed once per machine if venv creation fails with "ensurepip is not available"
 sudo apt install python3.10-venv
 

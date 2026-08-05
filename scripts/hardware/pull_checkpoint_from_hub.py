@@ -31,6 +31,9 @@ from huggingface_hub import list_repo_files, snapshot_download
 
 DEFAULT_REPO = "aayushis196/pi05-icon-arm"
 DEFAULT_OUT = "checkpoints"
+# Keep in sync with serve_hardware_single.py's --asset-id default, so the serve command
+# printed after a download only spells the flag out when it is actually needed.
+SERVE_DEFAULT_ASSET_ID = "aayushis196/icon_arm"
 
 
 def parse_args():
@@ -111,9 +114,9 @@ def main():
                 asset_id = stats[0].parent.relative_to(ckpt / "assets").as_posix()
                 print(f"  OK  {ckpt}   (asset_id: {asset_id})")
                 cmd = f"      uv run scripts/hardware/serve_hardware_single.py --checkpoint {ckpt} --task <task>"
-                # serve_hardware_single.py defaults to icon_arm_single; anything else
-                # must be passed explicitly or the norm stats will not resolve.
-                if asset_id != "icon_arm_single":
+                # Only spell out --asset-id when it differs from serve's default, so the
+                # printed command is copy-pasteable either way.
+                if asset_id != SERVE_DEFAULT_ASSET_ID:
                     cmd += f" --asset-id {asset_id}"
                 print(cmd)
             else:

@@ -24,7 +24,7 @@ stays re-interpretable.
 Usage (robot PC):
 
     source /opt/ros/humble/setup.bash
-    source ~/xArm_ws/install/setup.bash
+    source ~/xArm_ws_humble/install/setup.bash  # NOT ~/xArm_ws (py3.8 xarm_msgs)
     source ~/venvs/pi05_taco/bin/activate      # the ROS venv, not pi05_taco/.venv
 
     python record_node_openpi.py --task pick_bird_into_bin --num-episodes 50

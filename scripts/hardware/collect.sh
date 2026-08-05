@@ -20,10 +20,31 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export ICON_RAW_ROOT="${ICON_RAW_ROOT:-$HOME/icon_arm_data/raw}"
 CAMERAS="${ICON_CAMERAS:-camera_top,camera_wrist}"
 
+setup_hint() {
+  echo "  Open a FRESH terminal (~/.bashrc already sources ROS + the humble workspace)," >&2
+  echo "  then just:  source ~/venvs/pi05_taco/bin/activate" >&2
+  echo "  Re-sourcing in THIS shell will not help: ROS overlays are additive, so if" >&2
+  echo "  ~/xArm_ws was ever sourced here its python3.8 xarm_msgs keeps winning." >&2
+}
+
 if ! python -c "import rclpy" 2>/dev/null; then
   echo "error: rclpy not importable. Source the ROS 2 overlay and the collection venv:" >&2
-  echo "  source /opt/ros/humble/setup.bash && source ~/xArm_ws/install/setup.bash" >&2
-  echo "  source ~/venvs/icon_collect/bin/activate" >&2
+  setup_hint
+  exit 1
+fi
+
+# rclpy alone is not enough: it comes from /opt/ros/humble and imports fine even when
+# the WRONG workspace is sourced. xarm_msgs is the one that breaks -- ~/xArm_ws builds
+# it for python3.8, so under this python3.10 venv its C typesupport fails to load.
+# Check it here rather than letting it blow up after the operator has reset the scene.
+if ! python -c "
+from xarm_msgs.msg import RobotMsg
+RobotMsg.__class__.__import_type_support__()
+" 2>/dev/null; then
+  echo "error: xarm_msgs is unusable from this venv (typesupport failed to load)." >&2
+  echo "Almost always the wrong workspace: ~/xArm_ws builds xarm_msgs for python3.8," >&2
+  echo "while this venv is python3.10. Source the humble workspace instead:" >&2
+  setup_hint
   exit 1
 fi
 

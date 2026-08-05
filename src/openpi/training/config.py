@@ -629,8 +629,8 @@ ICON_ARM_PRETRAIN_INSTRUCTIONS = (
     "move the red mug to the left of the bowl",
 )
 ICON_ARM_FINETUNE_INSTRUCTIONS = (
-    "pour the coffee beans from the red mug to the grey bowl",
-    "wipe the table with the white cloth",
+    "put the cake on the cake tray",
+    "put the blue blocks on the green block and the red block on top of the blue block",
     "put the white cloth into the black bin",
 )
 

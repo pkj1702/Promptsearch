@@ -42,8 +42,10 @@ class Args:
     """Trained checkpoint dir, e.g. checkpoints/pi05_icon_arm_single/<exp>/<step>."""
     task: str = task_registry.by_split(task_registry.PRETRAIN)[0].name
     """Task name from tasks.py; supplies the default prompt if the client omits one."""
-    asset_id: str = "icon_arm_single"
-    """Must match what the checkpoint was trained with, so norm stats resolve."""
+    asset_id: str = "aayushis196/icon_arm"
+    """Norm-stats slot inside the checkpoint: assets/<asset_id>/norm_stats.json.
+    The icon configs do not override asset_id, so it defaults to the dataset repo_id.
+    Only pass this for an older checkpoint trained under a different slot."""
     host: str = "0.0.0.0"
     port: int = 8000
 
