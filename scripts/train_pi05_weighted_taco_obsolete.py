@@ -1,3 +1,6 @@
+#####obsolete
+
+
 r"""Importance-weighted ("weighted") TACO finetune of pi0.5 on the LIBERO 4-suite.
 
 Extends scripts/train_pi05_taco.py: instead of anchoring the QKV consensus penalty to a
