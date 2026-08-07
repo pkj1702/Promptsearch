@@ -362,17 +362,14 @@ ros2 launch icon_arm camera.launch.py select_cameras:=top,wrist
 # terminal A -- openpi venv. Loads norm stats from inside the checkpoint,
 # so no dataset is needed here. First inference JIT-compiles (~9 s); after
 # that it is ~80 ms per 10-step chunk.
-uv run scripts/hardware/serve_hardware_single.py \
-  --checkpoint checkpoints/icon_single_bird_iter10k/9999 \
-  --task pick_bird_into_bin --port 8000
 
 # for multi-task policy
-uv run scripts/hardware/serve_hardware_single.py   --checkpoint checkpoints/icon_pretrain_3task/14999   --task pick_2birds_into_bin --asset-id aayushis196/icon_arm --port 8000
+uv run scripts/hardware/serve_hardware_single.py   --checkpoint checkpoints/hardware_wtaco_put_cake_on_cake_tray_/9999  --task put_eraser_in_mug --asset_id aayushis196/icon_arm --port 8000
 
 # terminal B -- ROS venv, arm powered, cameras up, e-stop in hand
 source ~/venvs/pi05_taco/bin/activate
-python scripts/hardware/deploy_node.py --host localhost --port 8000 \
-  --task pick_bird_into_bin --replan-steps 5
+python scripts/hardware/deploy_node.py --host localhost --port 8000   --task put_cake_on_cake_tray --replan-steps 5   --speed 150 --acc 1000 --max_steps 800 --view-camera camera_left --save-dir ~/icon_arm_data/policy_rollout
+s 
 
 # to increase the speed of policy
 python scripts/hardware/deploy_node.py --host localhost --port 8000 \
@@ -383,6 +380,10 @@ python scripts/hardware/deploy_node.py --host localhost --port 8000 \
 python scripts/hardware/deploy_node.py --host localhost --port 8000 \
   --task pick_bird_into_bin --replan-steps 5 \
   --max-steps 800
+
+# to record third view camera for rollout videos
+python scripts/hardware/deploy_node.py --host localhost --port 8000 \
+  --task pick_bird_into_bin --replan-steps 5 --view-camera camera_left --save-dir ~/icon_arm_data/policy_rollout
 ```
 
 Expect two things on a first run, both normal: the **first inference pauses ~9 s** while

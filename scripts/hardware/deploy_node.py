@@ -79,6 +79,15 @@ class DeployNode(Node):
         self.wrist_img = None
         self.pose = None  # [x,y,z,roll,pitch,yaw]
 
+        # Optional third camera, RECORDED ONLY -- never part of the observation. The
+        # policy was trained on exactly camera_top + camera_wrist, so adding a third
+        # view to the obs would not match its input spec.
+        self.view_img = None
+        if getattr(args, "view_camera", ""):
+            topic = args.view_topic or f"/{args.view_camera}/{args.view_camera}/color/image_raw"
+            self.create_subscription(Image, topic, self._view_cb, 10)
+            self.get_logger().info(f"recording extra view from {topic}")
+
         self.motion_enable = self.create_client(SetInt16ById, "/xarm/motion_enable")
         self.set_mode = self.create_client(SetInt16, "/xarm/set_mode")
         self.set_state = self.create_client(SetInt16, "/xarm/set_state")
@@ -120,6 +129,10 @@ class DeployNode(Node):
     def _wrist_cb(self, msg):
         img = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
         self.wrist_img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    def _view_cb(self, msg):
+        img = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+        self.view_img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     def _state_cb(self, msg):
         self.pose = np.array(msg.pose)  # [x,y,z (mm), r,p,y (rad)]
@@ -174,6 +187,15 @@ class DeployNode(Node):
 
         State orientation is the real wrist orientation encoded RELATIVE to home
         (rotvec of R_home^-1 @ R_current) -- the same encoding the converter uses.
+
+        Returns ``(obs, pose, raw)`` where ``raw`` is the full-resolution (640x480)
+        camera pair this observation was built from, for --save-dir. Returned rather
+        than re-read from the callbacks so the recording holds exactly the frames the
+        policy saw, not whatever arrived a few milliseconds later.
+
+        The optional third view camera is deliberately NOT waited on and NOT part of
+        ``obs`` -- it is documentation only, and must never gate or alter what the
+        policy is given.
         """
         while rclpy.ok() and (
             self.top_img is None or self.wrist_img is None or self.pose is None or self._gripper is None
@@ -194,7 +216,7 @@ class DeployNode(Node):
             "observation/state": state,
             "prompt": prompt,
         }
-        return obs, pose
+        return obs, pose, (top, wrist)
 
 
 def check_target(target_xyz, action_step, args):
@@ -241,6 +263,19 @@ def parse_args():
         help="record the rollout under <save-dir>/<task>/rollout_NNN/ (default: off). "
         "Written in record_node_openpi.py's npz schema, so view_rollout.py renders it.",
     )
+    p.add_argument(
+        "--view-camera",
+        default="",
+        help="name of an extra camera to RECORD ONLY, e.g. camera_left. Never sent to the "
+        "policy (it was trained on camera_top + camera_wrist only) -- this is just a third "
+        "angle in the saved rollout. Topic defaults to /<name>/<name>/color/image_raw.",
+    )
+    p.add_argument(
+        "--view-topic",
+        default="",
+        help="explicit topic for --view-camera, if it does not follow the /<name>/<name>/"
+        "color/image_raw convention",
+    )
     return p.parse_args()
 
 
@@ -268,8 +303,9 @@ def save_rollout(save_dir: str, task: str, prompt: str, rec: dict, args) -> str 
         "actions": np.array(rec["actions"], dtype=np.float64),
         "commanded": np.array(rec["commanded"], dtype=np.float64),
         "timestamps_ns": np.array(rec["timestamps_ns"], dtype=np.int64),
-        "camera_top": np.stack(rec["camera_top"]),
-        "camera_wrist": np.stack(rec["camera_wrist"]),
+        # Every camera_* key, so an extra --view-camera lands here automatically and
+        # view_rollout.py (which globs camera_*) picks it up with no changes.
+        **{k: np.stack(v) for k, v in rec.items() if k.startswith("camera_") and v},
         "task": task,
         "instruction": prompt,
         "source": "policy_rollout",
@@ -287,11 +323,16 @@ def save_rollout(save_dir: str, task: str, prompt: str, rec: dict, args) -> str 
         "speed": args.speed,
         "acc": args.acc,
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "cameras": sorted(k for k in rec if k.startswith("camera_") and rec[k]),
+        "policy_cameras": ["camera_top", "camera_wrist"],
         "state_layout": ["x", "y", "z", "roll", "pitch", "yaw", "gripper"],
         "units": {"pose_xyz": "mm", "pose_rpy": "rad (extrinsic xyz)", "gripper": "raw xarm units"},
         "note": (
-            "Images are the 224x224 padded frames the POLICY saw, not raw 640x480, and "
-            "repeat within a chunk because observations refresh once per replan."
+            "Images are the full-resolution 640x480 frames the observation was built "
+            "from (the policy itself saw them resized to 224 with resize_with_pad). They "
+            "repeat within a chunk, because observations refresh once per replan. Any "
+            "camera beyond policy_cameras is an extra view recorded for documentation "
+            "only -- it was NOT part of the policy's input."
         ),
     }
     with open(os.path.join(rollout_dir, "meta.json"), "w") as f:
@@ -311,11 +352,15 @@ def main():
 
     # Accumulators for --save-dir. Appending is a pointer copy (~3 us/step), so this does
     # not affect execution timing; the stacking and compression happen once at the end.
-    rec = (
-        {k: [] for k in ("timestamps_ns", "state", "actions", "commanded", "camera_top", "camera_wrist")}
-        if args.save_dir
-        else None
-    )
+    # The extra view is stored under its own camera_* key, which is what view_rollout.py
+    # auto-discovers -- so a 3-camera rollout renders side by side with no extra flags.
+    view_key = ""
+    if args.view_camera:
+        view_key = args.view_camera if args.view_camera.startswith("camera_") else f"camera_{args.view_camera}"
+    rec_keys = ["timestamps_ns", "state", "actions", "commanded", "camera_top", "camera_wrist"]
+    if view_key:
+        rec_keys.append(view_key)
+    rec = {k: [] for k in rec_keys} if args.save_dir else None
 
     try:
         while rclpy.ok() and node.pose is None:
@@ -330,12 +375,24 @@ def main():
         if rec is not None:
             node.get_logger().info(f"recording rollout -> {args.save_dir}")
         while rclpy.ok() and executed < args.max_steps:
-            obs, pose = node.get_observation(prompt)
-            # Snapshot what the policy saw, for --save-dir. Taken here rather than per
-            # step because observations only refresh once per replan.
-            obs_top = obs["observation/image"]
-            obs_wrist = obs["observation/wrist_image"]
+            obs, pose, (raw_top, raw_wrist) = node.get_observation(prompt)
+            # Snapshot for --save-dir: the FULL-RESOLUTION 640x480 frames, matching what
+            # a teleop demo stores, so rollouts and demos are directly comparable and can
+            # be re-processed later. Taken here rather than per step because observations
+            # only refresh once per replan.
+            obs_top = raw_top
+            obs_wrist = raw_wrist
             obs_gripper = float(node._gripper)
+            # Latest frame from the record-only view camera. Never waited on: if it is
+            # slow or not publishing, the rollout still runs and we fall back to black
+            # rather than stalling the control loop on a camera the policy does not use.
+            obs_view = None
+            if view_key:
+                obs_view = (
+                    copy.deepcopy(node.view_img)
+                    if node.view_img is not None
+                    else np.zeros_like(raw_top)
+                )
             # np.array (not asarray) to COPY: the websocket hands back arrays backed by
             # a read-only msgpack buffer, and scipy's Rotation.from_rotvec rejects those
             # with "buffer source array is read-only".
@@ -367,6 +424,8 @@ def main():
                     rec["commanded"].append([*target_xyz, *rot.as_euler("xyz"), float(a[6])])
                     rec["camera_top"].append(obs_top)
                     rec["camera_wrist"].append(obs_wrist)
+                    if view_key:
+                        rec[view_key].append(obs_view)
                 node.move_pose([*target_xyz, *rot.as_euler("xyz")], speed=args.speed, acc=args.acc)
                 node.move_gripper(a[6])
                 executed += 1

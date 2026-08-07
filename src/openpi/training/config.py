@@ -631,7 +631,7 @@ ICON_ARM_PRETRAIN_INSTRUCTIONS = (
 ICON_ARM_FINETUNE_INSTRUCTIONS = (
     "put the cake on the cake tray",
     "put the blue blocks on the green block and the red block on top of the blue block",
-    "put the white cloth into the black bin",
+    "remove the lid from the bin and place the red bird inside",
 )
 
 
