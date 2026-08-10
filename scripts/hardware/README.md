@@ -364,6 +364,7 @@ ros2 launch icon_arm camera.launch.py select_cameras:=top,wrist
 # that it is ~80 ms per 10-step chunk.
 
 # for multi-task policy
+source ~/venvs/pi05_taco/bin/activate
 uv run scripts/hardware/serve_hardware_single.py   --checkpoint checkpoints/hardware_wtaco_put_cake_on_cake_tray_/9999  --task put_eraser_in_mug --asset_id aayushis196/icon_arm --port 8000
 
 # terminal B -- ROS venv, arm powered, cameras up, e-stop in hand

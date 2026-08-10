@@ -102,6 +102,8 @@ class DeployNode(Node):
         self.top_img = None
         self.wrist_img = None
         self.pose = None  # [x,y,z,roll,pitch,yaw]
+        self.err = 0
+        self.warn = 0
 
         # Optional third camera, RECORDED ONLY -- never part of the observation. The
         # policy was trained on exactly camera_top + camera_wrist, so adding a third
@@ -160,6 +162,13 @@ class DeployNode(Node):
 
     def _state_cb(self, msg):
         self.pose = np.array(msg.pose)  # [x,y,z (mm), r,p,y (rad)]
+        # Controller fault code (C31 collision, joint limits, ...). Nonzero means the arm
+        # has stopped accepting motion: every later set_position is ignored and
+        # wait_ready() then burns its full timeout per step, so the loop looks like it is
+        # running while nothing moves. Surfacing this turns 80 s of silent retrying into
+        # one clear abort.
+        self.err = int(getattr(msg, "err", 0))
+        self.warn = int(getattr(msg, "warn", 0))
 
     def _gripper_poll(self):
         if self._pending is not None and self._pending.done():
@@ -335,6 +344,13 @@ def parse_args():
         help="with --anchor commanded, fraction of the commanded-vs-measured error to "
         "absorb per chunk (0 = pure open-loop integration and it can drift, 1 = snap "
         "back exactly like 'measured'). Small values correct drift without the jerk.",
+    )
+    p.add_argument(
+        "--log-rpy",
+        action="store_true",
+        help="print measured / raw / commanded rpy every step. Use when the arm faults on "
+        "rotation: it shows whether as_euler is flipping across the +/-pi boundary (WRAP) "
+        "and how large the real rotation actually was.",
     )
     p.add_argument(
         "--max-lead",
@@ -566,6 +582,14 @@ def main():
             for a in action_chunk[: args.replan_steps]:
                 target_xyz = target_xyz + a[0:3]
                 rot = Rotation.from_rotvec(a[3:6]) * rot
+                if node.err:
+                    node.get_logger().error(
+                        f"ARM FAULT: controller error code {node.err} -- the arm has stopped "
+                        f"accepting motion (C31 = collision/abnormal current; also joint limit, "
+                        f"estop). Commands from here are ignored. Clear it on the controller, "
+                        f"check what it hit, then re-run."
+                    )
+                    return
                 err = check_target(target_xyz, a, args)
                 if err is not None:
                     node.get_logger().error(f"SAFETY STOP: {err}")
@@ -574,7 +598,20 @@ def main():
                 # a 2*pi step (see unwrap_rpy). Seeded from the measured pose.
                 if last_rpy is None:
                     last_rpy = np.asarray(pose[3:6], dtype=float)
-                rpy = unwrap_rpy(rot.as_euler("xyz"), last_rpy)
+                raw_rpy = rot.as_euler("xyz")
+                rpy = unwrap_rpy(raw_rpy, last_rpy)
+                if args.log_rpy:
+                    # How much the arm is actually being asked to rotate this step, and
+                    # how much the raw Euler numbers moved. A large jump in the raw
+                    # numbers next to a tiny real rotation IS the +/-pi wrap.
+                    real = float(np.linalg.norm(a[3:6]))
+                    raw_jump = float(np.abs(np.asarray(raw_rpy) - last_rpy).max())
+                    wrapped = raw_jump > np.pi
+                    node.get_logger().info(
+                        f"[{executed:4d}] meas rpy {np.round(pose[3:6], 4)}  "
+                        f"raw {np.round(raw_rpy, 4)}  cmd {np.round(rpy, 4)}  "
+                        f"real_rot {real:.5f} rad" + ("   <-- WRAP corrected" if wrapped else "")
+                    )
                 last_rpy = rpy
                 if rec is not None:
                     rec["timestamps_ns"].append(node.get_clock().now().nanoseconds)

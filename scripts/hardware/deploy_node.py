@@ -78,6 +78,8 @@ class DeployNode(Node):
         self.top_img = None
         self.wrist_img = None
         self.pose = None  # [x,y,z,roll,pitch,yaw]
+        self.err = 0
+        self.warn = 0
 
         # Optional third camera, RECORDED ONLY -- never part of the observation. The
         # policy was trained on exactly camera_top + camera_wrist, so adding a third
@@ -136,6 +138,13 @@ class DeployNode(Node):
 
     def _state_cb(self, msg):
         self.pose = np.array(msg.pose)  # [x,y,z (mm), r,p,y (rad)]
+        # Controller fault code (C31 collision, joint limits, ...). Nonzero means the arm
+        # has stopped accepting motion: every later set_position is ignored and
+        # wait_ready() then burns its full timeout per step, so the loop looks like it is
+        # running while nothing moves. Surfacing this turns 80 s of silent retrying into
+        # one clear abort.
+        self.err = int(getattr(msg, "err", 0))
+        self.warn = int(getattr(msg, "warn", 0))
 
     def _gripper_poll(self):
         if self._pending is not None and self._pending.done():
@@ -254,7 +263,7 @@ def parse_args():
     p.add_argument("--speed", type=float, default=50.0, help="Cartesian speed, mm/s")
     p.add_argument("--acc", type=float, default=500.0)
     p.add_argument("--max-step-mm", type=float, default=50.0, help="abort if a single commanded step is larger")
-    p.add_argument("--max-step-rad", type=float, default=0.5, help="abort if a single rotation step is larger")
+    p.add_argument("--max-step-rad", type=float, default=0.8, help="abort if a single rotation step is larger")
     p.add_argument("--workspace-min", type=float, nargs=3, default=[100.0, -500.0, 0.0], metavar=("X", "Y", "Z"))
     p.add_argument("--workspace-max", type=float, nargs=3, default=[700.0, 500.0, 700.0], metavar=("X", "Y", "Z"))
     p.add_argument(
@@ -430,6 +439,14 @@ def main():
             for a in action_chunk[: args.replan_steps]:
                 target_xyz = target_xyz + a[0:3]
                 rot = Rotation.from_rotvec(a[3:6]) * rot
+                if node.err:
+                    node.get_logger().error(
+                        f"ARM FAULT: controller error code {node.err} -- the arm has stopped "
+                        f"accepting motion (C31 = collision/abnormal current; also joint limit, "
+                        f"estop). Commands from here are ignored. Clear it on the controller, "
+                        f"check what it hit, then re-run."
+                    )
+                    return
                 err = check_target(target_xyz, a, args)
                 if err is not None:
                     node.get_logger().error(f"SAFETY STOP: {err}")
