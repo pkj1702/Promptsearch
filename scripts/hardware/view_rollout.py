@@ -14,6 +14,7 @@ Usage:
 import argparse
 import os
 import sys
+import zipfile
 
 import cv2
 import numpy as np
@@ -65,7 +66,15 @@ def main():
     npz_path = resolve_npz_path(args.rollout)
     out_path = args.out or default_out_path(npz_path)
 
-    npz = np.load(npz_path)
+    try:
+        npz = np.load(npz_path)
+    except zipfile.BadZipFile:
+        sys.exit(
+            f"{npz_path} is truncated -- the recorder was interrupted while writing it.\n"
+            f"Compressing a full-res rollout takes ~15-20 s after the arm stops; a Ctrl-C "
+            f"during that leaves a partial file.\n"
+            f"Check meta.json for what the rollout was; the frames are not recoverable."
+        )
     cameras = pick_cameras(npz, args.cameras)
     # np.load() on a compressed .npz lazily re-decompresses the whole array on
     # every npz[key] access -- load each camera stream into memory once here,

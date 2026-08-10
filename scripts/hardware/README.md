@@ -368,8 +368,7 @@ uv run scripts/hardware/serve_hardware_single.py   --checkpoint checkpoints/hard
 
 # terminal B -- ROS venv, arm powered, cameras up, e-stop in hand
 source ~/venvs/pi05_taco/bin/activate
-python scripts/hardware/deploy_node.py --host localhost --port 8000   --task put_cake_on_cake_tray --replan-steps 5   --speed 150 --acc 1000 --max_steps 800 --view-camera camera_left --save-dir ~/icon_arm_data/policy_rollout
-s 
+python scripts/hardware/deploy_node.py --host localhost --port 8000   --task put_cake_on_cake_tray --replan-steps 5   --speed 150 --acc 1000 --max_steps 800 --view-camera camera_left --save-dir ~/icon_arm_data/policy_rollouts 
 
 # to increase the speed of policy
 python scripts/hardware/deploy_node.py --host localhost --port 8000 \

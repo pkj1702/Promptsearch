@@ -337,7 +337,26 @@ def save_rollout(save_dir: str, task: str, prompt: str, rec: dict, args) -> str 
     }
     with open(os.path.join(rollout_dir, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
-    np.savez_compressed(os.path.join(rollout_dir, "rollout.npz"), **payload)
+
+    # Compressing full-res frames takes ~15-20 s and looks like a hang, so say so --
+    # a Ctrl-C here is what produces a truncated npz.
+    raw_mb = sum(v.nbytes for v in payload.values() if isinstance(v, np.ndarray)) // 1_000_000
+    print(f"compressing ~{raw_mb} MB to {rollout_dir}/rollout.npz -- do NOT interrupt...", flush=True)
+
+    # Write to a temp file and rename only on success: an interrupted save then leaves
+    # no rollout.npz at all, instead of a half-written one that loads as BadZipFile or,
+    # worse, silently loads with only the cameras that happened to finish.
+    final = os.path.join(rollout_dir, "rollout.npz")
+    # Must end in .npz: np.savez_compressed silently appends the extension otherwise,
+    # and the rename would then target a file that does not exist.
+    tmp = os.path.join(rollout_dir, "rollout.part.npz")
+    try:
+        np.savez_compressed(tmp, **payload)
+        os.replace(tmp, final)
+    except BaseException:  # includes KeyboardInterrupt
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
     return rollout_dir
 
 
