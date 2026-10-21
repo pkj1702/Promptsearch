@@ -18,6 +18,7 @@ are both local to it.
 | serve | robot PC | **openpi** | `serve_hardware_single.py` |
 | deploy | robot PC | **ROS** + `openpi-client` | `deploy_node.py` |
 | push/pull checkpoints | GPU box / robot PC | **openpi** | `push_checkpoint_to_hub.py`, `pull_checkpoint_from_hub.py` |
+| archive rollouts | robot PC | either | `push_rollouts_to_hub.py` |
 
 ### The two venvs (their names are confusingly similar — check which you are in)
 
@@ -371,6 +372,8 @@ uv run scripts/hardware/serve_hardware_single.py   --checkpoint checkpoints/hard
 source ~/venvs/pi05_taco/bin/activate
 python scripts/hardware/deploy_node.py --host localhost --port 8000   --task put_cake_on_cake_tray --replan-steps 5   --speed 150 --acc 1000 --max_steps 800 --view-camera camera_left --save-dir ~/icon_arm_data/policy_rollouts 
 
+
+
 # to increase the speed of policy
 python scripts/hardware/deploy_node.py --host localhost --port 8000 \
   --task pick_bird_into_bin --replan-steps 5 \
@@ -398,24 +401,80 @@ layout you have — `serve_hardware_single.py` only requires that it contain `pa
 with (default `icon_arm_single`) or the norm stats will not resolve.
 
 The client grabs `camera_top` + `camera_wrist` + EE pose + gripper, sends the obs,
-gets a 7-D action chunk, integrates the translation deltas from the current pose,
-holds the wrist orientation fixed, and commands `MoveCartesian` + gripper — the
-same executor and safety gates (`--workspace-min/max`, `--max-step-mm`,
-typed-`yes` confirm) as `replay_actions.py`. `--replan-steps` sets how many steps
-of each chunk run before re-querying (closed-loop). The node itself needs no
-jax/openpi — only `openpi-client` — so the ROS venv stays light even though the
-server happens to be on the same machine.
+gets a 7-D action chunk, integrates the translation **and rotation** deltas from the
+current pose, and commands `MoveCartesian` + gripper — the same executor and safety
+gates (`--workspace-min/max`, `--max-step-mm`, `--max-step-rad`, typed-`yes` confirm)
+as `replay_actions.py`. `--replan-steps` sets how many steps of each chunk run before
+re-querying (closed-loop). The node itself needs no jax/openpi — only `openpi-client` —
+so the ROS venv stays light even though the server happens to be on the same machine.
 
 Execution commands a **blocking `set_position` per step**, which is safe but runs at
 only a few Hz, well under the 10 Hz the action chunk assumes. That is fine for
 bring-up — the motion is just slower than demonstrated. For smooth runtime the change
 is to stream `set_servo_cartesian` instead, once you have confirmed it moves correctly.
 
-Three things the node keeps aligned with training, because each silently corrupts
-the policy otherwise: the state rotvec is sent as **zero** (training zeroed it, so
-its norm-stat span is zero and a real rotvec would explode the input); cameras are
-`camera_top`→`image`, `camera_wrist`→`wrist_image`; the gripper is raw xarm units,
-absolute in the action.
+Three things the node keeps aligned with training, because each silently corrupts the
+policy otherwise: the state orientation is the real wrist rotvec **relative to home**
+(`rotvec(R_home⁻¹ @ R_current)`, imported from `tasks.R_HOME_ROTVEC` so it cannot drift
+from the converter — absolute rotvec is wrong, it flips sign near angle π where this
+wrist parks); cameras are `camera_top`→`image`, `camera_wrist`→`wrist_image`; the gripper
+is raw xarm units, absolute in the action. Rotation is **not** zeroed at inference —
+`zero_rotation` is now per-task in `tasks.py`, and the policy itself decides how much to
+rotate, so a task that rotates does and one that does not stays put.
+
+> **Known bug: the ±π Euler wrap.** The node commands orientation as Euler angles via
+> `Rotation.as_euler("xyz")`, which returns roll in `(−π, π]` — and this wrist parks at
+> roll ≈ π. A real rotation of 1e-4 rad across that boundary flips the *representation*
+> by 2π, i.e. a commanded 360° wrist spin for essentially no motion; the arm jerks and can
+> fault on joint limits. Measured on a real rollout: roll went `+3.1415 → −3.1414` between
+> consecutive steps. Tasks that rotate about z (`stack_the_blocks`, `move_mug_left`) trip
+> it most. `deploy_node_fast.py` has the fix (`unwrap_rpy`, plus `--log-rpy` to watch for
+> it); `deploy_node.py` does **not** yet.
+
+### Viewing a rollout
+
+`--save-dir` writes `<save-dir>/<task>/rollout_NNN/{rollout.npz,meta.json}` in the same
+schema as a teleop demo, so [`view_rollout.py`](view_rollout.py) renders it unchanged and
+picks up all three cameras automatically:
+
+```bash
+python scripts/hardware/view_rollout.py \
+  ~/icon_arm_data/policy_rollouts/<task>/rollout_000 --out ~/Videos/rollout_000.mp4
+```
+
+It also stores `actions` (what the policy asked for) and `commanded` (the pose actually
+sent), which a demo has no equivalent of — that pair is what separates "the policy chose
+badly" from "the arm did not track the command" when a rollout misbehaves.
+
+Compression takes ~15–20 s after the arm stops and prints `do NOT interrupt`. **Wait for
+it.** A Ctrl-C there truncates the npz; the save is atomic so you get no file rather than
+a corrupt one, but earlier interrupted runs left npz files that still load while silently
+missing the cameras written last.
+
+### Archive rollouts to the Hub
+
+```bash
+uv run huggingface-cli login          # once, with YOUR write token
+
+# ALWAYS preview first -- the full tree is ~90 GB
+uv run python scripts/hardware/push_rollouts_to_hub.py --expect-user aayushis196 --dry-run
+
+# push one group, or one task within it
+uv run python scripts/hardware/push_rollouts_to_hub.py --expect-user aayushis196 sft_blocks
+uv run python scripts/hardware/push_rollouts_to_hub.py --expect-user aayushis196 \
+  wtaco_seq_cake_blocks/put_cake_on_cake_tray
+```
+
+Positional arguments are substring filters on the relative path — **never run it
+unfiltered**, a single 500-step 3-camera rollout is ~1.4 GB. Rollouts land in their own
+repo (`aayushis196/icon_arm-rollouts`), separate from the demos (`icon_arm-raw`) and the
+training set (`icon_arm`), since they are evaluation evidence rather than training data.
+
+Every rollout is opened before upload and refused if it does not load **or** if its npz is
+missing cameras that `meta.json` says should be there — the second case is the dangerous
+one, because a truncated rollout still loads and you would not notice the missing views
+until much later. Re-runs are idempotent: anything already in the repo is skipped. This
+script needs only numpy + huggingface_hub, so either venv works.
 
 ## Known issues in the upstream `icon_arm` package
 

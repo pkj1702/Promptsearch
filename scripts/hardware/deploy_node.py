@@ -64,6 +64,19 @@ GRIPPER_MIN = 0.0
 GRIPPER_MAX = 850.0
 
 
+def gripper_command(raw: float, threshold: float) -> float:
+    """Binarize the policy's gripper command: below ``threshold`` -> closed, else open.
+
+    The demos are effectively binary (95.9% of frames sit below 100 or above 700; the
+    4.1% in between is just the transit while it closes), so a partial value is
+    off-distribution -- and mid-carry it is what a slipping grip looks like.
+    A negative threshold passes the raw value through unchanged.
+    """
+    if threshold < 0:
+        return float(raw)
+    return GRIPPER_MIN if raw < threshold else GRIPPER_MAX
+
+
 class DeployNode(Node):
     GRIPPER_POLL_HZ = 30.0
 
@@ -267,6 +280,13 @@ def parse_args():
     p.add_argument("--workspace-min", type=float, nargs=3, default=[100.0, -500.0, 0.0], metavar=("X", "Y", "Z"))
     p.add_argument("--workspace-max", type=float, nargs=3, default=[700.0, 500.0, 700.0], metavar=("X", "Y", "Z"))
     p.add_argument(
+        "--gripper-threshold",
+        type=float,
+        default=425.0,
+        help="binarize the gripper: raw command below this -> fully closed, above -> fully "
+        "open. Stops a partial command from becoming a weak grip. Negative = send raw.",
+    )
+    p.add_argument(
         "--save-dir",
         default="",
         help="record the rollout under <save-dir>/<task>/rollout_NNN/ (default: off). "
@@ -439,6 +459,9 @@ def main():
             for a in action_chunk[: args.replan_steps]:
                 target_xyz = target_xyz + a[0:3]
                 rot = Rotation.from_rotvec(a[3:6]) * rot
+                # Gripper: binarize before it reaches hardware. `actions` keeps the raw
+                # value and `commanded` records what was actually sent.
+                g_cmd = gripper_command(a[6], args.gripper_threshold)
                 if node.err:
                     node.get_logger().error(
                         f"ARM FAULT: controller error code {node.err} -- the arm has stopped "
@@ -457,13 +480,13 @@ def main():
                     # -- NOT the relative-rotvec encoding the policy is fed.
                     rec["state"].append([*pose[0:6], obs_gripper])
                     rec["actions"].append(list(map(float, a)))
-                    rec["commanded"].append([*target_xyz, *rot.as_euler("xyz"), float(a[6])])
+                    rec["commanded"].append([*target_xyz, *rot.as_euler("xyz"), float(g_cmd)])
                     rec["camera_top"].append(obs_top)
                     rec["camera_wrist"].append(obs_wrist)
                     if view_key:
                         rec[view_key].append(obs_view)
                 node.move_pose([*target_xyz, *rot.as_euler("xyz")], speed=args.speed, acc=args.acc)
-                node.move_gripper(a[6])
+                node.move_gripper(g_cmd)
                 executed += 1
                 if executed % 10 == 0:
                     node.get_logger().info(f"step {executed}: xyz {np.round(target_xyz, 1)} gripper {a[6]:.0f}")
