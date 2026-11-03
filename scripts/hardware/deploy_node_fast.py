@@ -55,6 +55,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 from cv_bridge import CvBridge
@@ -83,9 +84,6 @@ import tasks as task_registry  # noqa: E402
 R_HOME = Rotation.from_rotvec(task_registry.R_HOME_ROTVEC)
 GRIPPER_MIN = 0.0
 GRIPPER_MAX = 850.0
-# Don't re-send the (blocking) gripper command for changes smaller than this. The raw
-# range is ~0..850, so 5 units is below what the hardware resolves anyway.
-GRIPPER_EPS = 5.0
 
 
 class DeployNode(Node):
@@ -104,6 +102,7 @@ class DeployNode(Node):
         self.pose = None  # [x,y,z,roll,pitch,yaw]
         self.err = 0
         self.warn = 0
+        self.mode = None
 
         # Optional third camera, RECORDED ONLY -- never part of the observation. The
         # policy was trained on exactly camera_top + camera_wrist, so adding a third
@@ -119,6 +118,7 @@ class DeployNode(Node):
         self.set_state = self.create_client(SetInt16, "/xarm/set_state")
         self.get_state = self.create_client(GetInt16, "/xarm/get_state")
         self.set_position = self.create_client(MoveCartesian, "/xarm/set_position")
+        self.servo_cartesian = self.create_client(MoveCartesian, "/xarm/set_servo_cartesian")
         self.gripper_move = self.create_client(GripperMove, "/xarm/set_gripper_position")
         self.gripper_enable = self.create_client(SetInt16, "/xarm/set_gripper_enable")
         self.gripper_mode = self.create_client(SetInt16, "/xarm/set_gripper_mode")
@@ -137,6 +137,8 @@ class DeployNode(Node):
             (self.gripper_speed, "set_gripper_speed"),
             (self.get_gripper, "get_gripper_position"),
         ]
+        if args.servo:
+            clients.append((self.servo_cartesian, "set_servo_cartesian"))
         for client, name in clients:
             while not client.wait_for_service(timeout_sec=1.0):
                 self.get_logger().info(f"waiting for {name}...")
@@ -169,6 +171,7 @@ class DeployNode(Node):
         # one clear abort.
         self.err = int(getattr(msg, "err", 0))
         self.warn = int(getattr(msg, "warn", 0))
+        self.mode = int(getattr(msg, "mode", -1))
 
     def _gripper_poll(self):
         if self._pending is not None and self._pending.done():
@@ -188,7 +191,9 @@ class DeployNode(Node):
 
     def enable(self):
         self._call(self.motion_enable, SetInt16ById.Request(id=8, data=1))
-        self._call(self.set_mode, SetInt16.Request(data=0))  # 0 = position mode
+        # 0 = position mode (planned, blended moves); 1 = servo mode (--servo), where the
+        # arm goes straight to each streamed pose with no planner in between.
+        self._call(self.set_mode, SetInt16.Request(data=1 if self.args.servo else 0))
         self._call(self.set_state, SetInt16.Request(data=0))
         self._call(self.gripper_enable, SetInt16.Request(data=1))
         self._call(self.gripper_mode, SetInt16.Request(data=0))
@@ -224,8 +229,20 @@ class DeployNode(Node):
         if wait:
             self.wait_ready()
 
+    def servo_move(self, pose6):
+        """Stream one servo-mode setpoint. The arm tracks it directly (no accel/decel
+        planning), so the caller must keep consecutive poses close together."""
+        r = self._call(
+            self.servo_cartesian,
+            MoveCartesian.Request(pose=[float(v) for v in pose6], speed=0.0, acc=0.0, mvtime=0.0),
+        )
+        return 0 if r is None else int(r.ret)
+
     def move_gripper(self, position):
-        self._call(self.gripper_move, GripperMove.Request(pos=float(np.clip(position, GRIPPER_MIN, GRIPPER_MAX))))
+        # Fire-and-forget: the service takes ~270 ms to answer, and blocking on it stalled
+        # the blended trajectory into a visible jerk at every gripper change. The response
+        # is drained by the next spin (get_observation / _call).
+        self.gripper_move.call_async(GripperMove.Request(pos=float(np.clip(position, GRIPPER_MIN, GRIPPER_MAX))))
 
     # -- observation -------------------------------------------------------
 
@@ -318,7 +335,7 @@ def parse_args():
     p.add_argument("--acc", type=float, default=500.0)
     p.add_argument("--max-step-mm", type=float, default=50.0, help="abort if a single commanded step is larger")
     p.add_argument("--max-step-rad", type=float, default=0.5, help="abort if a single rotation step is larger")
-    p.add_argument("--workspace-min", type=float, nargs=3, default=[100.0, -500.0, 0.0], metavar=("X", "Y", "Z"))
+    p.add_argument("--workspace-min", type=float, nargs=3, default=[50.0, -500.0, 0.0], metavar=("X", "Y", "Z"))
     p.add_argument("--workspace-max", type=float, nargs=3, default=[700.0, 500.0, 700.0], metavar=("X", "Y", "Z"))
     p.add_argument(
         "--save-dir",
@@ -377,6 +394,52 @@ def parse_args():
         help="rate to issue waypoints at when blending. Without the stop-and-wait there is "
         "nothing pacing the loop, so this throttles it to the dataset's 10 Hz instead of "
         "flooding the controller's command buffer.",
+    )
+    p.add_argument(
+        "--servo",
+        action="store_true",
+        help="servo mode (xArm mode 1): stream --servo-hz setpoints interpolated between the "
+        "policy's waypoints. The arm tracks them within a few mm instead of lagging 30-60 mm "
+        "behind the planner, so it follows the predicted trajectory at full speed with no "
+        "blend corner-cutting and no lag overshoot. No controller smoothing -- start slow.",
+    )
+    p.add_argument(
+        "--servo-hz",
+        type=float,
+        default=100.0,
+        help="setpoint rate in --servo mode (xArm accepts up to ~250 Hz).",
+    )
+    p.add_argument(
+        "--max-reach",
+        type=float,
+        default=655.0,
+        help="clamp the target's horizontal distance from the base (mm). The arm faulted "
+        "with C21 at 667-670 mm (z ~205); bin drops at 654-660 mm, z 147-175 were fine. "
+        "<= 0 disables.",
+    )
+    p.add_argument(
+        "--min-z",
+        type=float,
+        default=5.0,
+        help="clamp the target's z to at least this (mm) instead of SAFETY-STOPping below "
+        "the workspace floor. Keep it >= --workspace-min z.",
+    )
+    p.add_argument(
+        "--prefetch",
+        type=int,
+        default=2,
+        help="start the next chunk's observation + inference this many steps before the "
+        "current chunk ends, so the arm is not left waiting at every replan (that wait is "
+        "the per-chunk jerk). 0 = query only after the chunk finishes. Needs --replan-steps "
+        "+ --prefetch <= the policy's action horizon (10).",
+    )
+    p.add_argument(
+        "--gripper-eps",
+        type=float,
+        default=30.0,
+        help="only re-send the gripper when its command moves by more than this (raw units, "
+        "range ~0..850). Each send stalls the xArm driver ~150-300 ms -- including the next "
+        "arm move -- and the policy's gripper output wanders, so a small value means jerks.",
     )
     p.add_argument(
         "--view-camera",
@@ -501,6 +564,13 @@ def main():
             rclpy.spin_once(node, timeout_sec=0.1)
 
         node.enable()
+        want_mode = 1 if args.servo else 0
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and node.mode != want_mode:
+            rclpy.spin_once(node, timeout_sec=0.1)
+        if node.mode != want_mode:
+            node.get_logger().error(f"controller reports mode {node.mode}, expected {want_mode}; not starting")
+            return
         if not confirm("Start closed-loop policy execution on the arm?"):
             print("aborted")
             return
@@ -510,9 +580,17 @@ def main():
         # Persists across chunks so --anchor commanded can continue the trajectory.
         target_xyz, rot = None, None
         last_rpy = None
+        sent_pose = None  # last servo setpoint [xyz, rpy], for --servo interpolation
+        servo_dt = 1.0 / args.servo_hz
+        n_sub = max(1, int(round(args.servo_hz / args.policy_hz)))
         step_dt = 1.0 / args.policy_hz
         next_step = time.monotonic()
-        if args.radius >= 0:
+        if args.servo:
+            node.get_logger().info(
+                f"servo mode: {args.servo_hz:g} Hz setpoints interpolated between {args.policy_hz:g} Hz "
+                f"waypoints (--radius/--speed/--acc unused)"
+            )
+        elif args.radius >= 0:
             node.get_logger().info(
                 f"blending: radius {args.radius:g} mm, pacing {args.policy_hz:g} Hz "
                 f"(no per-step stop; --radius -1 restores the original behaviour)"
@@ -521,31 +599,53 @@ def main():
             node.get_logger().info("radius -1: stop at every waypoint (same as deploy_node.py)")
         if rec is not None:
             node.get_logger().info(f"recording rollout -> {args.save_dir}")
-        while rclpy.ok() and executed < args.max_steps:
+        def snapshot():
             obs, pose, (raw_top, raw_wrist) = node.get_observation(prompt)
-            # Snapshot for --save-dir: the FULL-RESOLUTION 640x480 frames, matching what
-            # a teleop demo stores, so rollouts and demos are directly comparable and can
-            # be re-processed later. Taken here rather than per step because observations
-            # only refresh once per replan.
-            obs_top = raw_top
-            obs_wrist = raw_wrist
-            obs_gripper = float(node._gripper)
             # Latest frame from the record-only view camera. Never waited on: if it is
             # slow or not publishing, the rollout still runs and we fall back to black
             # rather than stalling the control loop on a camera the policy does not use.
-            obs_view = None
+            view = None
             if view_key:
-                obs_view = (
-                    copy.deepcopy(node.view_img)
-                    if node.view_img is not None
-                    else np.zeros_like(raw_top)
-                )
+                view = copy.deepcopy(node.view_img) if node.view_img is not None else np.zeros_like(raw_top)
+            return obs, pose, raw_top, raw_wrist, float(node._gripper), view
+
+        # --prefetch: the observation + inference for the next chunk is started this many
+        # steps before the current chunk runs out, so the arm keeps receiving waypoints
+        # instead of stalling ~130 ms at every chunk boundary (the jerk). Inference runs
+        # on a worker thread; ROS spinning stays on this one.
+        prefetch = args.prefetch if ((args.servo or args.radius >= 0) and args.anchor == "commanded") else 0
+        if prefetch != args.prefetch:
+            node.get_logger().warn("--prefetch needs --radius >= 0 and --anchor commanded; disabled")
+        pool = ThreadPoolExecutor(max_workers=1) if prefetch > 0 else None
+        # (snapshot, future, commanded xyz at obs time, commanded rot at obs time)
+        pending = None
+        while rclpy.ok() and executed < args.max_steps:
+            if pending is None:
+                snap = snapshot()
+                result = client.infer(snap[0])
+                skip = 0
+                ref_xyz, ref_rot = target_xyz, rot
+            else:
+                snap, future, ref_xyz, ref_rot = pending
+                pending = None
+                result = future.result()
+                # The chunk was predicted from where the arm was `prefetch` steps ago, and
+                # the old chunk has executed those steps since -- drop them from the new one.
+                skip = prefetch
+            # Snapshot for --save-dir: the FULL-RESOLUTION 640x480 frames, matching what
+            # a teleop demo stores, so rollouts and demos are directly comparable and can
+            # be re-processed later. Taken per chunk rather than per step because
+            # observations only refresh once per replan.
+            obs, pose, obs_top, obs_wrist, obs_gripper, obs_view = snap
             # np.array (not asarray) to COPY: the websocket hands back arrays backed by
             # a read-only msgpack buffer, and scipy's Rotation.from_rotvec rejects those
             # with "buffer source array is read-only".
-            action_chunk = np.array(client.infer(obs)["actions"], dtype=np.float64)  # (H, 7)
+            action_chunk = np.array(result["actions"], dtype=np.float64)[skip:]  # (H - skip, 7)
             if len(action_chunk) < args.replan_steps:
-                node.get_logger().warn(f"chunk {len(action_chunk)} < replan {args.replan_steps}; executing all")
+                node.get_logger().warn(
+                    f"chunk {len(action_chunk)} (after skipping {skip} prefetched) < replan "
+                    f"{args.replan_steps}; executing all -- keep replan + prefetch <= action horizon"
+                )
 
             # Where this chunk integrates from. The POLICY decides how much to rotate (0
             # for tasks it learned don't rotate, real for ones that do); the executor just
@@ -564,22 +664,30 @@ def main():
             if args.anchor == "measured" or target_xyz is None:
                 target_xyz, rot = meas_xyz, meas_rot
             else:
+                # The tracking error is measured against what was commanded when the
+                # observation was taken (ref_*), and applied as a shift to the current
+                # target. Without prefetch the two are the same pose.
                 k = float(np.clip(args.anchor_correct, 0.0, 1.0))
-                target_xyz = target_xyz + k * (meas_xyz - target_xyz)
+                target_xyz = target_xyz + k * (meas_xyz - ref_xyz)
                 if k > 0:
-                    rot = Slerp([0.0, 1.0], Rotation.concatenate([rot, meas_rot]))(k)
+                    rot_err = meas_rot * ref_rot.inv()
+                    rot = Slerp([0.0, 1.0], Rotation.concatenate([Rotation.identity(), rot_err]))(k) * rot
                 # Leash the command to the arm. Correcting only k of the tracking error
                 # per chunk leaves a steady-state lead of lag/k, which for this arm's
                 # ~20 mm lag is >100 mm at k=0.2 -- enough to drive the target outside
                 # the workspace and fault the controller. Clamping bounds that without
                 # the per-chunk snap that makes 'measured' jerky; it only acts when the
                 # command has actually run away.
-                lead = target_xyz - meas_xyz
+                lead = ref_xyz + k * (meas_xyz - ref_xyz) - meas_xyz
                 dist = float(np.linalg.norm(lead))
                 if args.max_lead > 0 and dist > args.max_lead:
-                    target_xyz = meas_xyz + lead * (args.max_lead / dist)
+                    target_xyz = target_xyz - lead * (1.0 - args.max_lead / dist)
                     node.get_logger().warn(f"command led arm by {dist:.0f} mm; clamped to {args.max_lead:.0f}")
-            for a in action_chunk[: args.replan_steps]:
+            steps = action_chunk[: args.replan_steps]
+            for i, a in enumerate(steps):
+                if pool is not None and i == len(steps) - prefetch:
+                    next_snap = snapshot()
+                    pending = (next_snap, pool.submit(client.infer, next_snap[0]), target_xyz.copy(), rot)
                 target_xyz = target_xyz + a[0:3]
                 rot = Rotation.from_rotvec(a[3:6]) * rot
                 if node.err:
@@ -590,6 +698,22 @@ def main():
                         f"check what it hit, then re-run."
                     )
                     return
+                # Clamp (not abort) to the reachable radius. The box workspace allows x up
+                # to 700, but with the tool pointing down the arm runs out of reach ~665 mm
+                # out -- past that the controller faults with C21 (kinematics) and the run
+                # is over. Clamping the integrated target itself keeps it from running on.
+                reach = float(np.linalg.norm(target_xyz[0:2]))
+                if args.max_reach > 0 and reach > args.max_reach:
+                    target_xyz = target_xyz.copy()
+                    target_xyz[0:2] *= args.max_reach / reach
+                    node.get_logger().warn(f"target reach {reach:.0f} mm; clamped to --max-reach {args.max_reach:.0f}")
+                # Same idea for the table: with --anchor commanded the target runs ahead of
+                # the arm, so a descent overshoots by the lag and drops below z=0 (a SAFETY
+                # STOP on the eraser grasp). Hold it at the floor instead of aborting.
+                if target_xyz[2] < args.min_z:
+                    node.get_logger().warn(f"target z {target_xyz[2]:.1f} mm; clamped to --min-z {args.min_z:g}")
+                    target_xyz = target_xyz.copy()
+                    target_xyz[2] = args.min_z
                 err = check_target(target_xyz, a, args)
                 if err is not None:
                     node.get_logger().error(f"SAFETY STOP: {err}")
@@ -624,17 +748,47 @@ def main():
                     rec["camera_wrist"].append(obs_wrist)
                     if view_key:
                         rec[view_key].append(obs_view)
-                blending = args.radius >= 0
-                node.move_pose(
-                    [*target_xyz, *rpy],
-                    speed=args.speed,
-                    acc=args.acc,
-                    radius=args.radius,
-                    wait=not blending,
-                )
-                # The gripper service blocks; when blending, calling it every step would
-                # reintroduce a stall. Only send it when the command actually changed.
-                if last_gripper is None or abs(float(a[6]) - last_gripper) > GRIPPER_EPS:
+                blending = args.radius >= 0 and not args.servo
+                if args.servo:
+                    # Interpolate from the last setpoint to this waypoint and stream it at
+                    # --servo-hz. The arm tracks every setpoint directly, so it passes through
+                    # each predicted waypoint on time instead of lagging tens of mm behind a
+                    # planner -- which is what made blended targets overshoot.
+                    goal = np.array([*target_xyz, *rpy], dtype=float)
+                    if sent_pose is None:
+                        sent_pose = np.array([*pose[0:3], *pose[3:6]], dtype=float)
+                    jump = float(np.linalg.norm(goal[0:3] - sent_pose[0:3]))
+                    if jump > args.max_step_mm:
+                        node.get_logger().error(
+                            f"SAFETY STOP: servo waypoint {jump:.1f} mm from the last setpoint "
+                            f"exceeds --max-step-mm {args.max_step_mm}"
+                        )
+                        return
+                    next_tick = time.monotonic()
+                    for k in range(1, n_sub + 1):
+                        ret = node.servo_move(sent_pose + (goal - sent_pose) * (k / n_sub))
+                        if ret != 0:
+                            node.get_logger().warn(f"set_servo_cartesian returned {ret}")
+                        next_tick += servo_dt
+                        sleep = next_tick - time.monotonic()
+                        if sleep > 0:
+                            time.sleep(sleep)
+                        else:
+                            # Fell behind (e.g. a gripper call stalled the driver): don't
+                            # burst to catch up, just continue from now.
+                            next_tick = time.monotonic()
+                    sent_pose = goal
+                else:
+                    node.move_pose(
+                        [*target_xyz, *rpy],
+                        speed=args.speed,
+                        acc=args.acc,
+                        radius=args.radius,
+                        wait=not blending,
+                    )
+                # Async, but still only sent when the command actually changed, so the
+                # controller isn't flooded with near-identical gripper targets.
+                if last_gripper is None or abs(float(a[6]) - last_gripper) > args.gripper_eps:
                     node.move_gripper(a[6])
                     last_gripper = float(a[6])
                 if blending:
