@@ -1,0 +1,55 @@
+(define (problem LIBERO_Kitchen_Tabletop_Manipulation)
+  (:domain robosuite)
+  (:language open upper microwave)
+    (:regions
+      (microwave_stack_region
+          (:target kitchen_table)
+          (:ranges (
+              (-0.0001 0.2499 0.0001 0.2501)
+            )
+          )
+          (:yaw_rotation (
+              (3.3031853071795862 3.3031853071795862)
+            )
+          )
+      )
+      (stove_init_region
+          (:target kitchen_table)
+          (:ranges (
+              (-0.2001 -0.2001 -0.19990000000000002 -0.19990000000000002)
+            )
+          )
+          (:yaw_rotation (
+              (0.0 0.0)
+            )
+          )
+      )
+    )
+
+  (:fixtures
+    kitchen_table - kitchen_table
+    author_lower_microwave_1 - author_lower_microwave
+    author_upper_microwave_1 - author_upper_microwave
+    flat_stove_1 - flat_stove
+  )
+
+  (:objects
+  )
+
+  (:obj_of_interest
+    author_upper_microwave_1
+  )
+
+  (:init
+    (On author_lower_microwave_1 kitchen_table_microwave_stack_region)
+    (On author_upper_microwave_1 kitchen_table_microwave_stack_region)
+    (On flat_stove_1 kitchen_table_stove_init_region)
+    (Close author_lower_microwave_1)
+    (Close author_upper_microwave_1)
+  )
+
+  (:goal
+    (And (Open author_upper_microwave_1))
+  )
+
+)

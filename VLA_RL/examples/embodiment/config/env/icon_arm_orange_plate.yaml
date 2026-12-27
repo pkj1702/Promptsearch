@@ -1,0 +1,40 @@
+# ICON xArm 7 (real robot), orange -> plate (the checkpoint was trained on the apple). One physical arm = one env.
+# The arm is driven by scripts/hardware/rl_env_server.py (pi05_taco repo) on the robot PC;
+# this env is only its websocket client (rlinf/envs/icon_arm), so no ROS is needed here.
+env_type: icon_arm
+
+total_num_envs: null
+
+# auto_reset False: one rollout epoch = exactly one episode. After the operator's verdict the
+# arm goes home and the rest of the epoch is padding that the actor masks out of the loss.
+auto_reset: False
+ignore_terminations: False
+max_steps_per_rollout_epoch: 320
+max_episode_steps: 320   # 32 s at 10 Hz. The wide apple demos average 174 steps (8722 frames / 50 episodes at 10 Hz).
+
+reward_coef: 1.0         # reward on the operator's success key; everything else is 0
+
+seed: 0
+group_size: 1
+use_fixed_reset_state_ids: False
+is_eval: False
+
+# Positive prompt. actor.model.openpi.prompt_override, if set, replaces it.
+task_description: "put orange on plate"
+# Only for the operator's display ("iteration 3, rollout 12/64").
+episodes_per_iteration: ${algorithm.rollout_epoch}
+
+# Where rl_env_server.py is reachable FROM THE TRAINER. Default: this machine's end of the
+# reverse ssh tunnel opened on the robot PC
+#   ssh -N -o ServerAliveInterval=30 -R 127.0.0.1:18765:127.0.0.1:8765 <user>@<this server>
+# (the tailnet does not let this server open port 8765 on xarmpc1, 100.82.66.92, directly).
+# The launcher's ROBOT_HOST / ROBOT_PORT override both.
+server:
+  host: 127.0.0.1
+  port: 18765
+  connect_timeout_s: 1800   # how long to keep retrying while the robot server is down
+
+video_cfg:
+  save_video: False
+  info_on_video: True
+  video_base_dir: ${runner.logger.log_path}/video/train

@@ -1,379 +1,349 @@
-# openpi
+# Promptsearch
 
-openpi holds open-source models and packages for robotics, published by the [Physical Intelligence team](https://www.physicalintelligence.company/).
+실제 로봇(UFACTORY xArm 7)에서 π₀.₅ VLA를 학습·평가하고, **프롬프트만 바꾼 새 태스크**로 확장하는 프로젝트입니다.
+한 태스크의 데모로 학습한 정책에 학습하지 않은 프롬프트를 주고, contrastive prompt guidance(CPG)와
+실제 로봇 PPO로 그 태스크를 수행하게 만드는 것이 목표입니다.
 
-Currently, this repo contains three types of models:
-- the [π₀ model](https://www.physicalintelligence.company/blog/pi0), a flow-based vision-language-action model (VLA).
-- the [π₀-FAST model](https://www.physicalintelligence.company/research/fast), an autoregressive VLA, based on the FAST action tokenizer.
-- the [π₀.₅ model](https://www.physicalintelligence.company/blog/pi05), an upgraded version of π₀ with better open-world generalization trained with [knowledge insulation](https://www.physicalintelligence.company/research/knowledge_insulation). Note that, in this repository, we currently only support the flow matching head for both $\pi_{0.5}$ training and inference.
+이 문서는 두 가지를 다룹니다.
 
-For all models, we provide _base model_ checkpoints, pre-trained on 10k+ hours of robot data, and examples for using them out of the box or fine-tuning them to your own datasets.
+1. [데모 수집](#1-데모-수집): SpaceMouse로 데모를 모으고 데이터셋으로 만들기
+2. [VLA_RL](#2-vla_rl-실제-로봇-평가와-ppo): GPU 서버의 정책으로 실제 로봇을 평가하고 PPO로 학습하기
 
-This is an experiment: $\pi_0$ was developed for our own robots, which differ from the widely used platforms such as [ALOHA](https://tonyzhaozh.github.io/aloha/) and [DROID](https://droid-dataset.github.io/), and though we are optimistic that researchers and practitioners will be able to run creative new experiments adapting $\pi_0$ to their own platforms, we do not expect every such attempt to be successful. All this is to say: $\pi_0$ may or may not work for you, but you are welcome to try it and see!
+## 구성
 
-## TACO Continual-Learning Fine-Tuning (this fork)
+| 경로 | 내용 | 실행 위치 |
+|---|---|---|
+| [`scripts/hardware/`](scripts/hardware) | 데모 수집, 데이터 변환, 로봇 env 서버, 배포 | 로봇 PC |
+| [`scripts/hardware/tasks.py`](scripts/hardware/tasks.py) | 태스크 이름과 프롬프트 목록 | 로봇 PC, 변환하는 PC |
+| [`VLA_RL/`](VLA_RL) | RLinf 기반 평가·PPO 코드 | GPU 서버 |
+| [`src/openpi/`](src/openpi) | π₀.₅ 모델과 학습 코드 (openpi 기반) | GPU 서버, 로봇 PC |
 
-This fork adds **TACO**, a continual-learning fine-tuning method for π₀.₅ on LIBERO: a *one-sided consensus-ADMM* penalty. The model is fully fine-tuned on new tasks while a method-of-multipliers drift penalty `u·(θ−z) + (ρ/2)‖θ−z‖²` pulls a chosen parameter subset (QKV attention kernels by default) back toward a frozen pretrained reference θ_pre, trading transfer to new tasks against forgetting of pretraining tasks. The plain BC finetune of the same script is the clean forgetting baseline. Core ADMM ops live in `src/openpi/training/admm.py`.
-
-### Pipelines
-
-Every experiment is three phases driven by one script: **pretrain** (full finetune of π₀.₅ base on the pretraining task set → θ_pre), **bc_finetune** (plain finetune on the new tasks, baseline), and **taco_finetune** (same, plus the drift penalty anchored at θ_pre). Two curricula are provided:
-
-**1. LIBERO-40 holdout split — `scripts/train_pi05_taco.py`** (config `pi05_libero_taco`).
-Pretrains on a seeded N-of-10-per-suite split of the 40 tasks in `physical-intelligence/libero`; finetunes on the held-out complement. The split is derived from `--split-seed` alone (single source of truth: `scripts/libero_task_split.py`, shared with eval — tasks always cross the train/eval boundary as *strings*, never indices).
-
-```bash
-uv run scripts/train_pi05_taco.py --mode pretrain      --exp-name pre_seed7  --split-seed 7
-uv run scripts/train_pi05_taco.py --mode bc_finetune   --exp-name bc_seed7   --split-seed 7 --pretrained-path <pre-ckpt>/params
-uv run scripts/train_pi05_taco.py --mode taco_finetune --exp-name taco_seed7 --split-seed 7 --pretrained-path <pre-ckpt>/params --taco.rho 0.02
-```
-
-**2. LIBERO-90 mixture — `scripts/train_pi05_taco_libero90mix.py`** (config `pi05_libero90mix_taco`).
-Pretrains on LIBERO-{goal,object,spatial} (30 of the 40 tasks) **mixed with all of LIBERO-90** ([`jesbu1/libero_90_lerobot`](https://huggingface.co/datasets/jesbu1/libero_90_lerobot), ~747k frames total, natural proportions); finetunes on 3 long-horizon LIBERO-10 tasks (pot-on-stove, mugs-on-plates, items-into-basket — overridable via `--finetune-tasks`). The LIBERO-90 dataset lives in its own LeRobot root (`--libero90-root`, default `/data/aayushi/libero90/lerobot`), kept strictly separate from the LIBERO-40 cache. Norm stats must be computed over the mixture first:
+더 자세한 문서: [하드웨어 전체 가이드](scripts/hardware/README.md) · [하드웨어 주의사항](scripts/hardware/HARDWARE_NOTES.md) ·
+[openpi / TACO README](README_openpi.md)
 
 ```bash
-uv run scripts/train_pi05_taco_libero90mix.py --mode norm_stats    --exp-name stats
-uv run scripts/train_pi05_taco_libero90mix.py --mode pretrain      --exp-name l90mix_pre
-uv run scripts/train_pi05_taco_libero90mix.py --mode bc_finetune   --exp-name l90mix_bc   --pretrained-path <pre-ckpt>/params
-uv run scripts/train_pi05_taco_libero90mix.py --mode taco_finetune --exp-name l90mix_taco --pretrained-path <pre-ckpt>/params --taco.rho 0.02
+git clone -b hardware https://github.com/pkj1702/Promptsearch.git
 ```
 
-### Key flags
+### Python 환경
 
-| Flag | Meaning |
-|------|---------|
-| `--taco.rho` | Penalty strength ρ (start lower, e.g. 0.005–0.02, when the penalty covers more parameters) |
-| `--taco.penalty-group` | Parameter subset the penalty/consensus act on: default QKV; `all`, `vision`, `language`, `attn`, `mlp`, … |
-| `--taco.dual-period` / `--taco.consensus-period` | Cadence of the dual update u ← u + ρ(θ−z) and the moving consensus z ← (θ+θ_pre)/2 |
-| `--taco.anchor-path` | Anchor the penalty on a different checkpoint than `--pretrained-path` (e.g. π₀.₅ base) |
-| `--taco.adaptive-rho` / `--taco.warmup-steps` | Boyd residual-balancing for ρ / steps before the penalty engages |
-| `--trainable-group` | Train ONLY this parameter group (independent of the penalty subset); default = full finetune |
-| `--fsdp-devices N` | Shard model/optimizer/consensus state across N GPUs |
+| 환경 | 들어가는 법 | 쓰는 곳 |
+|---|---|---|
+| ROS venv | `source ~/venvs/pi05_taco/bin/activate` | 로봇을 다루는 모든 스크립트 |
+| openpi venv | 저장소 루트에서 `uv run ...` | 데이터 변환, 업로드, 학습 |
+| VLA_RL venv | 실행 스크립트가 `VLA_RL/.venv`를 자동으로 활성화 | GPU 서버의 평가·PPO |
 
-### Low-VRAM variants (e.g. 2× L40S 48GB)
+ROS venv를 처음 만드는 방법은 [하드웨어 가이드 0절](scripts/hardware/README.md#0-one-time-setup-on-the-robot-pc)에 있습니다.
 
-`--taco.penalty-group all` makes θ_pre/z/u three full-model fp32 copies (~40 GB), which does not fit small cards. `scripts/train_pi05_taco_offload.py` and `scripts/train_pi05_taco_libero90mix_offload.py` are copies of the two drivers whose `--offload-consensus` (default ON) pins those arrays in **host RAM** (`pinned_host` memory kind) and streams them over PCIe into each jitted step, so only the FSDP-sharded train state (~27 GB/card at `--fsdp-devices 2`) occupies VRAM. Training math is identical; cost is PCIe streaming time. Requires free host RAM ≥ the offloaded arrays. Run with `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 --fsdp-devices 2 --batch-size 8`; use `--no-offload-consensus` for pretrain/bc modes (the arrays are inert there).
+> **안전:** 아래 명령은 실제 로봇을 움직입니다. 팔 주변을 비우고 비상정지 버튼을 손에 둔 상태에서 실행하세요.
 
-### Evaluation
+---
 
-Evaluate with the standard openpi flow (`scripts/serve_policy.py` + `examples/libero/main.py`, see [examples/libero](examples/libero/README.md)); `scripts/eval_pi05_libero40.sh` drives the LIBERO-40 suites and matches tasks against `task.language` strings from the same split module. Checkpoints self-document via `hparams.json` and `train_metrics.jsonl` (+ loss/penalty/dual plots) written next to the saved params.
+## 1. 데모 수집
 
-## Updates
+### 동작 방식
 
-- [Sept 2025] We released PyTorch support in openpi.
-- [Sept 2025] We released pi05, an upgraded version of pi0 with better open-world generalization.
-- [Sept 2025]: We have added an [improved idle filter](examples/droid/README_train.md#data-filtering) for DROID training.
-- [Jun 2025]: We have added [instructions](examples/droid/README_train.md) for using `openpi` to train VLAs on the full [DROID dataset](https://droid-dataset.github.io/). This is an approximate open-source implementation of the training pipeline used to train pi0-FAST-DROID. 
+사람이 SpaceMouse로 팔을 조종하는 동안, 레코더가 카메라 2대와 로봇 상태를 20 Hz로 함께 저장합니다.
 
-
-## Requirements
-
-To run the models in this repository, you will need an NVIDIA GPU with at least the following specifications. These estimations assume a single GPU, but you can also use multiple GPUs with model parallelism to reduce per-GPU memory requirements by configuring `fsdp_devices` in the training config. Please also note that the current training script does not yet support multi-node training.
-
-| Mode               | Memory Required | Example GPU        |
-| ------------------ | --------------- | ------------------ |
-| Inference          | > 8 GB          | RTX 4090           |
-| Fine-Tuning (LoRA) | > 22.5 GB       | RTX 4090           |
-| Fine-Tuning (Full) | > 70 GB         | A100 (80GB) / H100 |
-
-The repo has been tested with Ubuntu 22.04, we do not currently support other operating systems.
-
-## Installation
-
-When cloning this repo, make sure to update submodules:
-
-```bash
-git clone --recurse-submodules git@github.com:Physical-Intelligence/openpi.git
-
-# Or if you already cloned the repo:
-git submodule update --init --recursive
+```
+SpaceMouse ─ spacenav_node ─ xarm_teleop_node ─→ xArm 7
+                                                   │ 로봇 상태
+camera_top, camera_wrist ──────────────────────────┤
+                                                   ▼
+                          record_node_openpi.py → rollout_XXX/{rollout.npz, meta.json}
+                                                   │ convert_hw_to_lerobot.py
+                                                   ▼
+                                    LeRobot 데이터셋 (10 Hz, 224x224) → Hugging Face
 ```
 
-We use [uv](https://docs.astral.sh/uv/) to manage Python dependencies. See the [uv installation instructions](https://docs.astral.sh/uv/getting-started/installation/) to set it up. Once uv is installed, run the following to set up the environment:
-
-```bash
-GIT_LFS_SKIP_SMUDGE=1 uv sync
-GIT_LFS_SKIP_SMUDGE=1 uv pip install -e .
-```
-
-NOTE: `GIT_LFS_SKIP_SMUDGE=1` is needed to pull LeRobot as a dependency.
-
-## Setting up LIBERO eval environment
-```bash
-uv venv --python 3.8 examples/libero/.venv
-source examples/libero/.venv/bin/activate
-uv pip sync examples/libero/requirements.txt third_party/libero/requirements.txt \
-  --extra-index-url https://download.pytorch.org/whl/cu113 --index-strategy=unsafe-best-match
-uv pip install -e packages/openpi-client -e third_party/libero
-```
-
-**Docker**: As an alternative to uv installation, we provide instructions for installing openpi using Docker. If you encounter issues with your system setup, consider using Docker to simplify installation. See [Docker Setup](docs/docker.md) for more details.
-
-
-
-
-## Model Checkpoints
-
-### Base Models
-We provide multiple base VLA model checkpoints. These checkpoints have been pre-trained on 10k+ hours of robot data, and can be used for fine-tuning.
-
-| Model        | Use Case    | Description                                                                                                 | Checkpoint Path                                |
-| ------------ | ----------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| $\pi_0$      | Fine-Tuning | Base [π₀ model](https://www.physicalintelligence.company/blog/pi0) for fine-tuning                | `gs://openpi-assets/checkpoints/pi0_base`      |
-| $\pi_0$-FAST | Fine-Tuning | Base autoregressive [π₀-FAST model](https://www.physicalintelligence.company/research/fast) for fine-tuning | `gs://openpi-assets/checkpoints/pi0_fast_base` |
-| $\pi_{0.5}$    | Fine-Tuning | Base [π₀.₅ model](https://www.physicalintelligence.company/blog/pi05) for fine-tuning    | `gs://openpi-assets/checkpoints/pi05_base`      |
-
-### Fine-Tuned Models
-We also provide "expert" checkpoints for various robot platforms and tasks. These models are fine-tuned from the base models above and intended to run directly on the target robot. These may or may not work on your particular robot. Since these checkpoints were fine-tuned on relatively small datasets collected with more widely available robots, such as ALOHA and the DROID Franka setup, they might not generalize to your particular setup, though we found some of these, especially the DROID checkpoint, to generalize quite broadly in practice.
-
-| Model                    | Use Case    | Description                                                                                                                                                                                              | Checkpoint Path                                       |
-| ------------------------ | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| $\pi_0$-FAST-DROID       | Inference   | $\pi_0$-FAST model fine-tuned on the [DROID dataset](https://droid-dataset.github.io/): can perform a wide range of simple table-top manipulation tasks 0-shot in new scenes on the DROID robot platform | `gs://openpi-assets/checkpoints/pi0_fast_droid`       |
-| $\pi_0$-DROID            | Fine-Tuning | $\pi_0$ model fine-tuned on the [DROID dataset](https://droid-dataset.github.io/): faster inference than $\pi_0$-FAST-DROID, but may not follow language commands as well                                | `gs://openpi-assets/checkpoints/pi0_droid`            |
-| $\pi_0$-ALOHA-towel      | Inference   | $\pi_0$ model fine-tuned on internal [ALOHA](https://tonyzhaozh.github.io/aloha/) data: can fold diverse towels 0-shot on ALOHA robot platforms                                                          | `gs://openpi-assets/checkpoints/pi0_aloha_towel`      |
-| $\pi_0$-ALOHA-tupperware | Inference   | $\pi_0$ model fine-tuned on internal [ALOHA](https://tonyzhaozh.github.io/aloha/) data: can unpack food from a tupperware container                                                                                                             | `gs://openpi-assets/checkpoints/pi0_aloha_tupperware` |
-| $\pi_0$-ALOHA-pen-uncap  | Inference   | $\pi_0$ model fine-tuned on public [ALOHA](https://dit-policy.github.io/) data: can uncap a pen                                                                                                          | `gs://openpi-assets/checkpoints/pi0_aloha_pen_uncap`  |
-| $\pi_{0.5}$-LIBERO      | Inference   | $\pi_{0.5}$ model fine-tuned for the [LIBERO](https://libero-project.github.io/datasets) benchmark: gets state-of-the-art performance (see [LIBERO README](examples/libero/README.md)) | `gs://openpi-assets/checkpoints/pi05_libero`      |
-| $\pi_{0.5}$-DROID      | Inference / Fine-Tuning | $\pi_{0.5}$ model fine-tuned on the [DROID dataset](https://droid-dataset.github.io/) with [knowledge insulation](https://www.physicalintelligence.company/research/knowledge_insulation): fast inference and good language-following | `gs://openpi-assets/checkpoints/pi05_droid`      |
-
-
-By default, checkpoints are automatically downloaded from `gs://openpi-assets` and are cached in `~/.cache/openpi` when needed. You can overwrite the download path by setting the `OPENPI_DATA_HOME` environment variable.
-
-
-
-
-## Running Inference for a Pre-Trained Model
-
-Our pre-trained model checkpoints can be run with a few lines of code (here our $\pi_0$-FAST-DROID model):
-```python
-from openpi.training import config as _config
-from openpi.policies import policy_config
-from openpi.shared import download
-
-config = _config.get_config("pi05_droid")
-checkpoint_dir = download.maybe_download("gs://openpi-assets/checkpoints/pi05_droid")
-
-# Create a trained policy.
-policy = policy_config.create_trained_policy(config, checkpoint_dir)
-
-# Run inference on a dummy example.
-example = {
-    "observation/exterior_image_1_left": ...,
-    "observation/wrist_image_left": ...,
-    ...
-    "prompt": "pick up the fork"
-}
-action_chunk = policy.infer(example)["actions"]
-```
-You can also test this out in the [example notebook](examples/inference.ipynb).
-
-We provide detailed step-by-step examples for running inference of our pre-trained checkpoints on [DROID](examples/droid/README.md) and [ALOHA](examples/aloha_real/README.md) robots.
-
-**Remote Inference**: We provide [examples and code](docs/remote_inference.md) for running inference of our models **remotely**: the model can run on a different server and stream actions to the robot via a websocket connection. This makes it easy to use more powerful GPUs off-robot and keep robot and policy environments separate.
-
-**Test inference without a robot**: We provide a [script](examples/simple_client/README.md) for testing inference without a robot. This script will generate a random observation and run inference with the model. See [here](examples/simple_client/README.md) for more details.
-
-
-
-
-
-## Fine-Tuning Base Models on Your Own Data
-
-We will fine-tune the $\pi_{0.5}$ model on the [LIBERO dataset](https://libero-project.github.io/datasets) as a running example for how to fine-tune a base model on your own data. We will explain three steps:
-1. Convert your data to a LeRobot dataset (which we use for training)
-2. Defining training configs and running training
-3. Spinning up a policy server and running inference
-
-### 1. Convert your data to a LeRobot dataset
-
-We provide a minimal example script for converting LIBERO data to a LeRobot dataset in [`examples/libero/convert_libero_data_to_lerobot.py`](examples/libero/convert_libero_data_to_lerobot.py). You can easily modify it to convert your own data! You can download the raw LIBERO dataset from [here](https://huggingface.co/datasets/openvla/modified_libero_rlds), and run the script with:
-
-```bash
-uv run examples/libero/convert_libero_data_to_lerobot.py --data_dir /path/to/your/libero/data
-```
-
-**Note:** If you just want to fine-tune on LIBERO, you can skip this step, because our LIBERO fine-tuning configs point to a pre-converted LIBERO dataset. This step is merely an example that you can adapt to your own data.
-
-### 2. Defining training configs and running training
-
-To fine-tune a base model on your own data, you need to define configs for data processing and training. We provide example configs with detailed comments for LIBERO below, which you can modify for your own dataset:
-
-- [`LiberoInputs` and `LiberoOutputs`](src/openpi/policies/libero_policy.py): Defines the data mapping from the LIBERO environment to the model and vice versa. Will be used for both, training and inference.
-- [`LeRobotLiberoDataConfig`](src/openpi/training/config.py): Defines how to process raw LIBERO data from LeRobot dataset for training.
-- [`TrainConfig`](src/openpi/training/config.py): Defines fine-tuning hyperparameters, data config, and weight loader.
-
-We provide example fine-tuning configs for [π₀](src/openpi/training/config.py), [π₀-FAST](src/openpi/training/config.py), and [π₀.₅](src/openpi/training/config.py) on LIBERO data.
-
-Before we can run training, we need to compute the normalization statistics for the training data. Run the script below with the name of your training config:
-
-```bash
-uv run scripts/compute_norm_stats.py --config-name pi05_libero
-```
-
-Now we can kick off training with the following command (the `--overwrite` flag is used to overwrite existing checkpoints if you rerun fine-tuning with the same config):
-
-```bash
-XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 uv run scripts/train.py pi05_libero --exp-name=my_experiment --overwrite
-```
-
-The command will log training progress to the console and save checkpoints to the `checkpoints` directory. You can also monitor training progress on the Weights & Biases dashboard. For maximally using the GPU memory, set `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9` before running training -- this enables JAX to use up to 90% of the GPU memory (vs. the default of 75%).
-
-**Note:** We provide functionality for *reloading* normalization statistics for state / action normalization from pre-training. This can be beneficial if you are fine-tuning to a new task on a robot that was part of our pre-training mixture. For more details on how to reload normalization statistics, see the [norm_stats.md](docs/norm_stats.md) file.
-
-### 3. Spinning up a policy server and running inference
-
-Once training is complete, we can run inference by spinning up a policy server and then querying it from a LIBERO evaluation script. Launching a model server is easy (we use the checkpoint for iteration 20,000 for this example, modify as needed):
-
-```bash
-uv run scripts/serve_policy.py policy:checkpoint --policy.config=pi05_libero --policy.dir=checkpoints/pi05_libero/my_experiment/20000
-```
-
-This will spin up a server that listens on port 8000 and waits for observations to be sent to it. We can then run an evaluation script (or robot runtime) that queries the server.
-
-For running the LIBERO eval in particular, we provide (and recommend using) a Dockerized workflow that handles both the policy server and the evaluation script together. See the [LIBERO README](examples/libero/README.md) for more details.
-
-If you want to embed a policy server call in your own robot runtime, we have a minimal example of how to do so in the [remote inference docs](docs/remote_inference.md).
-
-
-
-### More Examples
-
-We provide more examples for how to fine-tune and run inference with our models on the ALOHA platform in the following READMEs:
-- [ALOHA Simulator](examples/aloha_sim)
-- [ALOHA Real](examples/aloha_real)
-- [UR5](examples/ur5)
-
-## PyTorch Support
-
-openpi now provides PyTorch implementations of π₀ and π₀.₅ models alongside the original JAX versions! The PyTorch implementation has been validated on the LIBERO benchmark (both inference and finetuning). A few features are currently not supported (this may change in the future):
-
-- The π₀-FAST model
-- Mixed precision training
-- FSDP (fully-sharded data parallelism) training
-- LoRA (low-rank adaptation) training
-- EMA (exponential moving average) weights during training
-
-### Setup
-1. Make sure that you have the latest version of all dependencies installed: `uv sync`
-
-2. Double check that you have transformers 4.53.2 installed: `uv pip show transformers`
-
-3. Apply the transformers library patches:
-   ```bash
-   cp -r ./src/openpi/models_pytorch/transformers_replace/* .venv/lib/python3.11/site-packages/transformers/
-   ```
-
-This overwrites several files in the transformers library with necessary model changes: 1) supporting AdaRMS, 2) correctly controlling the precision of activations, and 3) allowing the KV cache to be used without being updated.
-
-**WARNING**: With the default uv link mode (hardlink), this will permanently affect the transformers library in your uv cache, meaning the changes will survive reinstallations of transformers and could even propagate to other projects that use transformers. To fully undo this operation, you must run `uv cache clean transformers`.
-
-### Converting JAX Models to PyTorch
-
-To convert a JAX model checkpoint to PyTorch format:
-
-```bash
-uv run examples/convert_jax_model_to_pytorch.py \
-    --checkpoint_dir /path/to/jax/checkpoint \
-    --config_name <config name> \
-    --output_path /path/to/converted/pytorch/checkpoint
-```
-
-### Running Inference with PyTorch
-
-The PyTorch implementation uses the same API as the JAX version - you only need to change the checkpoint path to point to the converted PyTorch model:
+- **원본은 가공하지 않습니다.** 위치는 mm, 회전은 rad, 이미지는 640x480 그대로 저장합니다.
+- **변환할 때 학습용 형식이 됩니다.** 10 Hz로 줄이고 이미지를 224x224로 맞춥니다.
+  - state (7차원): xyz(mm), 홈 자세 기준 회전벡터, 그리퍼
+  - action (7차원): xyz 변화량, 회전 변화량, 그리퍼 목표값(절대값)
+- **프롬프트가 태스크를 구분합니다.** `tasks.py`의 문장이 데이터에 그대로 기록되므로, 수집을 시작한 뒤에는 바꾸지 마세요.
+
+### 1-1. 태스크 등록
+
+[`tasks.py`](scripts/hardware/tasks.py)의 `TASKS`에 한 줄을 추가합니다. 이미 있는 태스크면 건너뜁니다.
 
 ```python
-from openpi.training import config as _config
-from openpi.policies import policy_config
-from openpi.shared import download
-
-config = _config.get_config("pi05_droid")
-checkpoint_dir = "/path/to/converted/pytorch/checkpoint"
-
-# Create a trained policy (automatically detects PyTorch format)
-policy = policy_config.create_trained_policy(config, checkpoint_dir)
-
-# Run inference (same API as JAX)
-action_chunk = policy.infer(example)["actions"]
+Task("put_left_cup_to_box", "put left cup to box", KYUNGJOON, 50),
+#     태스크 이름             프롬프트                split      에피소드 수
 ```
 
-### Policy Server with PyTorch
-
-The policy server works identically with PyTorch models - just point to the converted checkpoint directory:
+등록된 태스크 확인:
 
 ```bash
-uv run scripts/serve_policy.py policy:checkpoint \
-    --policy.config=pi05_droid \
-    --policy.dir=/path/to/converted/pytorch/checkpoint
+python scripts/hardware/tasks.py --split kyungjoon
 ```
 
-### Finetuning with PyTorch
+### 1-2. 로봇 PC에서 노드 켜기
 
-To finetune a model in PyTorch:
-
-1. Convert the JAX base model to PyTorch format:
-   ```bash
-   uv run examples/convert_jax_model_to_pytorch.py \
-       --config_name <config name> \
-       --checkpoint_dir /path/to/jax/base/model \
-       --output_path /path/to/pytorch/base/model
-   ```
-
-2. Specify the converted PyTorch model path in your config using `pytorch_weight_path`
-
-3. Launch training using one of these modes:
+터미널을 하나씩 열어 실행합니다.
 
 ```bash
-# Single GPU training:
-uv run scripts/train_pytorch.py <config_name> --exp_name <run_name> --save_interval <interval>
+# 터미널 1: 로봇 팔
+ros2 launch icon_arm xarm.launch.py profile:=bird
 
-# Example:
-uv run scripts/train_pytorch.py debug --exp_name pytorch_test
-uv run scripts/train_pytorch.py debug --exp_name pytorch_test --resume  # Resume from latest checkpoint
+# 터미널 2: 카메라
+ros2 launch icon_arm camera.launch.py profile:=bird select_cameras:=top,wrist
 
-# Multi-GPU training (single node):
-uv run torchrun --standalone --nnodes=1 --nproc_per_node=<num_gpus> scripts/train_pytorch.py <config_name> --exp_name <run_name>
+# 터미널 3: SpaceMouse
+ros2 run spacenav spacenav_node
 
-# Example:
-uv run torchrun --standalone --nnodes=1 --nproc_per_node=2 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_ddp_test
-uv run torchrun --standalone --nnodes=1 --nproc_per_node=2 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_ddp_test --resume
-
-# Multi-Node Training:
-uv run torchrun \
-    --nnodes=<num_nodes> \
-    --nproc_per_node=<gpus_per_node> \
-    --node_rank=<rank_of_node> \
-    --master_addr=<master_ip> \
-    --master_port=<port> \
-    scripts/train_pytorch.py <config_name> --exp_name=<run_name> --save_interval <interval>
+# 터미널 4: 텔레옵 (켜면 팔이 홈 자세로 움직임)
+ICON_ARM_PROFILE=bird ros2 run icon_arm xarm_teleop_node
 ```
 
-### Precision Settings
+**터미널 4에서 `h`를 눌러야** 텔레옵이 시작됩니다. 팔이 시작 자세로 움직이고 그리퍼가 열립니다.
+다른 터미널에서 누르거나 한글 입력 상태에서 누르면 반응하지 않습니다.
 
-JAX and PyTorch implementations handle precision as follows:
+| SpaceMouse 조작 (`bird` 프로필) | 동작 |
+|---|---|
+| 그냥 움직이기 | 이동 |
+| 왼쪽 버튼을 누른 채 움직이기 | 회전 |
+| 오른쪽 버튼 | 그리퍼 열기 / 닫기 |
+| 두 버튼을 0.3초 이상 같이 누르기 | 시작 자세로 돌아가기 |
 
-**JAX:**
-1. Inference: most weights and computations in bfloat16, with a few computations in float32 for stability
-2. Training: defaults to mixed precision: weights and gradients in float32, (most) activations and computations in bfloat16. You can change to full float32 training by setting `dtype` to float32 in the config.
+### 1-3. 수집
 
-**PyTorch:**
-1. Inference: matches JAX -- most weights and computations in bfloat16, with a few weights converted to float32 for stability
-2. Training: supports either full bfloat16 (default) or full float32. You can change it by setting `pytorch_training_precision` in the config. bfloat16 uses less memory but exhibits higher losses compared to float32. Mixed precision is not yet supported.
+```bash
+# 터미널 5
+cd scripts/hardware
+source ~/venvs/pi05_taco/bin/activate
+./collect.sh kyungjoon put_left_cup_to_box
+```
 
-With torch.compile, inference speed is comparable between JAX and PyTorch.
+에피소드마다 다음을 반복합니다.
 
-## Troubleshooting
+1. 물체를 배치하고 `Enter`로 녹화를 시작합니다.
+2. SpaceMouse로 태스크를 수행합니다.
+3. `Ctrl-C`로 녹화를 끝냅니다.
+4. `y`(또는 `Enter`)로 저장하거나 `n`으로 버립니다. `q`는 **방금 찍은 것을 버리고** 종료합니다.
 
-We will collect common issues and their solutions here. If you encounter an issue, please check here first. If you can't find a solution, please file an issue on the repo (see [here](CONTRIBUTING.md) for guidelines).
+저장 위치는 `~/icon_arm_data/raw/kyungjoon/<태스크>/rollout_XXX/`입니다.
 
-| Issue                                     | Resolution                                                                                                                                                                                   |
-| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `uv sync` fails with dependency conflicts | Try removing the virtual environment directory (`rm -rf .venv`) and running `uv sync` again. If issues persist, check that you have the latest version of `uv` installed (`uv self update`). |
-| Training runs out of GPU memory           | Make sure you set `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9` (or higher) before running training to allow JAX to use more GPU memory. You can also use `--fsdp-devices <n>` where `<n>` is your number of GPUs, to enable [fully-sharded data parallelism](https://engineering.fb.com/2021/07/15/open-source/fsdp/), which reduces memory usage in exchange for slower training (the amount of slowdown depends on your particular setup). If you are still running out of memory, you may want to consider disabling EMA.        |
-| Policy server connection errors           | Check that the server is running and listening on the expected port. Verify network connectivity and firewall settings between client and server.                                            |
-| Missing norm stats error when training    | Run `scripts/compute_norm_stats.py` with your config name before starting training.                                                                                                          |
-| Dataset download fails                    | Check your internet connection. For HuggingFace datasets, ensure you're logged in (`huggingface-cli login`).                                                                                 |
-| CUDA/GPU errors                           | Verify NVIDIA drivers are installed correctly. For Docker, ensure nvidia-container-toolkit is installed. Check GPU compatibility. You do NOT need CUDA libraries installed at a system level --- they will be installed via uv. You may even want to try *uninstalling* system CUDA libraries if you run into CUDA issues, since system libraries can sometimes cause conflicts. |
-| Import errors when running examples       | Make sure you've installed all dependencies with `uv sync`. Some examples may have additional requirements listed in their READMEs.                    |
-| Action dimensions mismatch                | Verify your data processing transforms match the expected input/output dimensions of your robot. Check the action space definitions in your policy classes.                                  |
-| Diverging training loss                            | Check the `q01`, `q99`, and `std` values in `norm_stats.json` for your dataset. Certain dimensions that are rarely used can end up with very small `q01`, `q99`, or `std` values, leading to huge states and actions after normalization. You can manually adjust the norm stats as a workaround. |
+**중간에 멈췄다면** 남은 개수를 직접 지정해서 이어 갑니다. `collect.sh`를 다시 실행하면 번호는 이어지지만
+처음 설정한 개수(50개)를 새로 더 받습니다.
+
+```bash
+python record_node_openpi.py --task put_left_cup_to_box --num-episodes 20
+```
+
+**같은 태스크를 다른 조건으로 다시 수집할 때는** 저장 폴더를 나눕니다. 나누지 않으면 기존 데모 뒤에 붙습니다.
+
+```bash
+ICON_RAW_ROOT=~/icon_arm_data/raw_wide_init ICON_NOTE="wide initial position range" \
+  ./collect.sh kyungjoon put_apple_on_plate
+```
+
+### 1-4. 변환과 업로드
+
+변환 스크립트는 `--raw-root` 아래의 **모든 태스크**를 한 데이터셋으로 묶습니다.
+한 태스크만 넣으려면 그 태스크만 연결한 임시 폴더를 만들어 넘깁니다.
+
+```bash
+# 저장소 루트에서
+export TASK=put_left_cup_to_box
+export HF_USER=<Hugging Face 계정>
+export HF_LEROBOT_HOME=~/icon_arm_data/lerobot_kyungjoon
+
+RAW_ONE=$(mktemp -d) && mkdir -p $RAW_ONE/kyungjoon
+ln -s ~/icon_arm_data/raw/kyungjoon/$TASK $RAW_ONE/kyungjoon/$TASK
+
+# 변환
+uv run scripts/hardware/convert_hw_to_lerobot.py --raw-root $RAW_ONE --repo-name $HF_USER/$TASK
+
+# 업로드: 먼저 --dry-run으로 계정과 개수를 확인 (기본은 비공개, 공개하려면 --public)
+uv run scripts/hardware/push_dataset_to_hub.py --expect-user $HF_USER --repo-name $HF_USER/$TASK --dry-run
+uv run scripts/hardware/push_dataset_to_hub.py --expect-user $HF_USER --repo-name $HF_USER/$TASK
+```
+
+- 데이터를 다시 수집했다면 `--repo-name`에 `_v2`처럼 새 이름을 붙여 이전 데이터셋과 구분하세요.
+- 공용 PC에는 다른 사람의 Hugging Face 로그인이 남아 있을 수 있습니다. `--expect-user`가 계정이 다르면 업로드를 막습니다.
+
+---
+
+## 2. VLA_RL: 실제 로봇 평가와 PPO
+
+### 동작 방식
+
+정책은 GPU 서버에서, 로봇은 로봇 PC에서 돌아갑니다. 둘은 SSH 터널로 연결됩니다.
+
+```
+        GPU 서버 (VLA_RL)                                로봇 PC
+┌──────────────────────────────┐            ┌────────────────────────────────┐
+│ π₀.₅ 정책 (+ CPG)            │  액션 5스텝 │ rl_env_server.py               │
+│ IconArmEnv                   │ ─────────→ │  · 안전 제한을 적용해 팔 구동   │
+│ PPO actor / value head       │ ←───────── │  · 카메라와 상태 읽기           │
+│                              │ 관측, 보상  │  · 사람이 s / f 로 판정         │
+└──────────────────────────────┘            └────────────────────────────────┘
+        127.0.0.1:18765  ←── SSH 역방향 터널 ──→  127.0.0.1:8765
+```
+
+1. 사람이 물체를 배치하고 `Enter`를 누르면 에피소드가 시작됩니다.
+2. 로봇 PC가 카메라 이미지 2장과 로봇 상태를 보냅니다.
+3. 정책이 10스텝을 예측하고, 그중 앞 5스텝(0.5초)만 실행한 뒤 다시 관측합니다.
+4. 사람이 성공(`s`, 보상 1) 또는 실패(`f`, 보상 0)를 누르면 끝납니다. 320스텝(32초)이 지나면 판정을 묻습니다.
+5. 팔이 홈으로 돌아가고 다음 에피소드를 기다립니다.
+
+작업 범위, 최소 높이, 한 스텝 최대 이동량 같은 **안전 제한은 모두 로봇 PC에 있고** GPU 서버에서 바꿀 수 없습니다.
+연결이 끊기면 팔은 실행 중이던 동작까지만 하고 멈춥니다.
+
+#### CPG (contrastive prompt guidance)
+
+정책이 학습한 문장에 끌려가는 것을 줄이는 방법입니다. 디노이징 스텝마다 두 프롬프트로 속도를 계산해 합칩니다.
+
+```
+v = v_neg + w · (v_pos − v_neg)
+```
+
+- **positive**: 지금 시키려는 문장. 예: `put right cup to box`
+- **negative**: 체크포인트가 **학습한** 문장. 예: `put left cup to box`
+- **w**: 세기. `1.0`이면 CPG를 끈 것과 같고, 이 프로젝트의 설정 파일은 1.5와 3.0을 씁니다.
+
+#### PPO
+
+CPG를 켠 채로 모은 실제 로봇 에피소드로 정책을 업데이트합니다. 제공된 설정의 주요 값은 다음과 같습니다.
+
+| 항목 | 값 |
+|---|---|
+| 1 iteration | 실제 로봇 64 에피소드 (약 1시간) |
+| 학습하는 부분 | action expert와 value head (VLM은 고정) |
+| 그래디언트 | positive와 negative 양쪽 모두 |
+| 보상 | 성공 1, 실패 0 (사람이 판정) |
+| 업데이트 | update epoch 4, lr 5e-6, value lr 1e-4, γ 0.99, GAE λ 0.95 |
+| 저장 | iteration마다 체크포인트 저장 |
+
+평가는 탐색 노이즈 없이, PPO 데이터 수집은 노이즈를 넣고 샘플링합니다.
+
+### 2-1. 준비: 체크포인트
+
+`VLA_RL`은 **LoRA를 병합하고 PyTorch로 변환한** 체크포인트를 읽습니다. 폴더는 이런 모양이어야 합니다.
+
+```
+<체크포인트>/
+├── *.safetensors
+├── assets/<데이터셋 소유자>/<데이터셋 이름>/norm_stats.json
+└── <데이터셋 소유자> -> assets/<데이터셋 소유자>      # 심볼릭 링크
+```
+
+평가 스크립트는 `~/openpi/checkpoints/torch/` 아래에서 체크포인트를 찾습니다. JAX → PyTorch 변환은
+[`examples/convert_jax_model_to_pytorch.py`](examples/convert_jax_model_to_pytorch.py)를 쓰며,
+LoRA 병합 스크립트는 이 저장소에 들어 있지 않습니다.
+
+### 2-2. 로봇 PC
+
+평가와 PPO 모두 같습니다. **텔레옵, `spacenav_node`, `deploy_node*.py`, `go_home.sh`는 먼저 끄세요.**
+
+```bash
+# 터미널 1: 로봇 팔
+ros2 launch icon_arm xarm.launch.py profile:=bird
+
+# 터미널 2: 카메라
+ros2 launch icon_arm camera.launch.py profile:=bird select_cameras:=top,wrist
+
+# 터미널 3: 로봇 env 서버 (저장소 루트에서)
+source ~/venvs/pi05_taco/bin/activate
+python scripts/hardware/rl_env_server.py --port 8765 \
+    --log-dir ~/icon_arm_data/rl_runs/right_cup_box_eval
+
+# 터미널 4: SSH 터널 (켜 둔 채로 유지, 아무 출력이 없으면 정상)
+ssh -N -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive \
+    -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
+    -R 127.0.0.1:18765:127.0.0.1:8765 <user>@<gpu-server>
+```
+
+- `--log-dir`의 `episodes.jsonl`은 이어쓰기입니다. 평가마다 새 폴더 이름을 쓰세요.
+- 관측과 액션까지 저장하려면 `--save-dir <폴더>`를 추가합니다.
+- 팔을 움직이지 않고 카메라와 상태만 점검하려면 `--check-obs 5`로 실행합니다.
+- 터널 옵션은 비밀번호 로그인 서버 기준입니다. 키로 로그인한다면 `PubkeyAuthentication`, `PreferredAuthentications` 옵션을 빼세요.
+
+### 2-3. GPU 서버: 평가
+
+`VLA_RL` 폴더에서 실행합니다. 아래는 left cup으로 학습한 체크포인트를 `put right cup to box`로 평가하는 예시입니다.
+
+```bash
+CUDA_VISIBLE_DEVICES=<GPU 1개> \
+CKPT=~/openpi/checkpoints/torch/<체크포인트 폴더> \
+LOG_DIR=$PWD/logs/$(date +%Y%m%d-%H%M%S)-right_cup_box_eval \
+bash examples/embodiment/eval_icon_arm_green_bell_pepper_plate.sh 10 \
+    "env.eval.task_description=put right cup to box" \
+    runner.logger.experiment_name=icon_arm_right_cup_box_eval
+```
+
+`10`은 에피소드 수입니다. 이 스크립트의 기본값은 피망 태스크지만, 체크포인트와 프롬프트를 덮어써서 다른 태스크에도 씁니다.
+기본은 CPG가 꺼진 상태입니다. 켜려면 마지막 줄 끝에 ` \`를 붙이고 이어서 씁니다.
+
+```bash
+    actor.model.openpi.cpg_enable=True \
+    "actor.model.openpi.cpg_negative_prompt=put left cup to box" \
+    actor.model.openpi.cpg_guidance_scale=1.5
+```
+
+- **미리 확인:** 맨 앞에 `DRY_RUN=1`을 붙이면 로봇을 움직이지 않고 실행될 명령만 출력합니다.
+- **결과:** 로그의 `EVAL_METRICS` 줄과 `$LOG_DIR/eval_result.json`, 로봇 PC의 `episodes.jsonl`에 남습니다.
+
+### 2-4. GPU 서버: PPO 학습
+
+| 설정 파일 (`VLA_RL/examples/embodiment/config/`) | 학습한 태스크 → 새 태스크 | w | GPU |
+|---|---|---|---|
+| `icon_arm_bird_bowl_ppo_openpi_pi05_cpg_neg_w3.0` | bird → basket에서 bird → bowl | 3.0 | 2개 |
+| `icon_arm_orange_plate_ppo_openpi_pi05_wide_cpg_neg_w1.5` | apple → plate에서 orange → plate | 1.5 | 1개 |
+
+```bash
+CUDA_VISIBLE_DEVICES=<GPU> bash examples/embodiment/run_icon_arm_bird_bowl_ppo.sh \
+    icon_arm_orange_plate_ppo_openpi_pi05_wide_cpg_neg_w1.5
+```
+
+실행 전에 설정 파일의 다음 값을 자기 환경에 맞게 바꾸세요.
+
+- `actor.model.model_path`: 체크포인트 폴더 (bird 설정은 `rollout.model.model_path`도 같이)
+- `actor.model.openpi_data.repo_id`: `norm_stats.json`이 있는 데이터셋 이름
+- `runner.checkpoint_dir`: 체크포인트를 저장할 위치
+
+이어서 학습:
+
+```bash
+CUDA_VISIBLE_DEVICES=<GPU> bash examples/embodiment/run_icon_arm_bird_bowl_ppo.sh <설정 이름> \
+    runner.resume_dir=<checkpoint_dir>/checkpoints/global_step_N
+```
+
+학습한 체크포인트 평가 (프롬프트와 CPG는 학습 설정을 그대로 사용):
+
+```bash
+CONFIG=<설정 이름> CUDA_VISIBLE_DEVICES=<GPU> bash examples/embodiment/eval_icon_arm_bird_bowl.sh 10 \
+    <checkpoint_dir>/checkpoints/global_step_N
+```
+
+### 2-5. 에피소드 진행 (로봇 PC 터미널 3)
+
+| 키 | 동작 |
+|---|---|
+| `Enter` 또는 `Space` | 물체 배치를 마치고 에피소드 시작 |
+| `s` | 성공 |
+| `f` | 실패 |
+| `Ctrl-C` | 서버 종료 (팔은 마지막 위치에서 멈춤) |
+
+---
+
+## 문제 해결
+
+| 증상 | 확인할 것 |
+|---|---|
+| `connect, errno=111`, `Tcp control connection failed` | 컨트롤 박스가 부팅 중일 수 있습니다. 1분쯤 뒤 다시 실행하고, 계속되면 xArm Studio(`http://<로봇 IP>:18333`)에서 에러를 확인합니다. |
+| SpaceMouse를 움직여도 팔이 가만히 있음 | `xarm_teleop_node`가 켜져 있는지, 그 터미널에서 영문 상태로 `h`를 눌렀는지 확인합니다. |
+| `xarm_msgs is unusable from this venv` | 다른 ROS 워크스페이스가 source된 상태입니다. 새 터미널을 열고 ROS venv만 활성화합니다. |
+| SSH `Too many authentication failures` | 위 터널 명령의 `PubkeyAuthentication=no` 옵션을 넣습니다. |
+| 평가가 연결을 기다리다 종료됨 | GPU 서버는 30분까지 기다립니다. env 서버와 터널을 켠 뒤 다시 실행합니다. |
+| 지정한 GPU가 아닌 다른 GPU를 사용함 | 이미 떠 있는 Ray는 예전 GPU를 계속 씁니다. 그 Ray를 쓰는 작업이 없는지 확인하고 `ray stop` 후 실행합니다. |
+| `norm stats` 관련 오류 | 2-1의 심볼릭 링크가 있는지, `repo_id`가 실제 폴더 이름과 같은지 확인합니다. |
+
+## 출처
+
+- [openpi](https://github.com/Physical-Intelligence/openpi) (Physical Intelligence): π₀.₅ 모델과 학습 코드
+- `aayushis196/pi05_taco`: 이 저장소의 기반. TACO 학습 코드와 하드웨어 수집·배포 코드
+- [RLinf](https://github.com/RLinf/RLinf): `VLA_RL`의 기반 RL 프레임워크
+- DeLock ([arXiv:2604.23121](https://arxiv.org/abs/2604.23121)): contrastive prompt guidance
+
+라이선스는 [LICENSE](LICENSE)와 [VLA_RL/LICENSE](VLA_RL/LICENSE)를 따릅니다.

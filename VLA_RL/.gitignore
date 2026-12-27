@@ -1,0 +1,33 @@
+__pycache__
+.vscode
+*.log
+*.idx
+*.npy
+*.txt
+!requirements/**
+!docs/*
+*.DS_Store
+*.out
+build
+docs/build
+dist
+logs/*
+outputs/*
+*.so
+.venv
+.docs-venv
+uv.lock
+rlinf/envs/maniskill/assets
+PKG-INFO
+*.egg-info/
+.claude/settings.json
+
+# local runtime artifacts (not source)
+ray_tmp*/
+tmp/
+wandb/
+.venv-*/
+# upstream clone, re-fetch with: git clone https://github.com/RLinf/Isaac-GR00T.git third_party/Isaac-GR00T-rlinf
+third_party/
+# custom LIBERO task init states are small and required by the task suites
+!rlinf/envs/libero/init_states/**/*.npy
