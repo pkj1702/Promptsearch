@@ -33,6 +33,9 @@ class Policy(BasePolicy):
         metadata: dict[str, Any] | None = None,
         pytorch_device: str = "cpu",
         is_pytorch: bool = False,
+        cpg_negative_prompt: str | None = None,
+        cpg_guidance_scale: float = 3.0,
+        cpg_guidance_clip: float | None = None,
     ):
         """Initialize the Policy.
 
@@ -46,12 +49,35 @@ class Policy(BasePolicy):
             pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda:0").
                           Only relevant when is_pytorch=True.
             is_pytorch: Whether the model is a PyTorch model. If False, assumes JAX model.
+            cpg_negative_prompt: If set, enables DeLock contrastive prompt guidance (CPG): every
+                request is run under both the request's own (positive) prompt and this negative
+                (trained) prompt, and the vector fields are combined as v_neg + w * (v_pos - v_neg).
+                Can be overridden per request via the "cpg_negative_prompt" key in the observation
+                (empty string disables CPG for that request). JAX and PyTorch models.
+            cpg_guidance_scale: The CPG guidance scale w. Can be overridden per request via the
+                "cpg_guidance_scale" key in the observation. w=1 is equivalent to standard inference
+                with the positive prompt.
+            cpg_guidance_clip: If set, caps the norm of the CPG extrapolation term
+                (w - 1) * (v_pos - v_neg) at this multiple of ||v_pos|| (see
+                `Pi0.sample_actions`). Can be overridden per request via the "cpg_guidance_clip"
+                key in the observation (a negative value disables clipping for that request).
+                None (default) disables clipping.
         """
         self._model = model
         self._input_transform = _transforms.compose(transforms)
         self._output_transform = _transforms.compose(output_transforms)
         self._sample_kwargs = sample_kwargs or {}
-        self._metadata = metadata or {}
+        self._cpg_negative_prompt = cpg_negative_prompt
+        self._cpg_guidance_scale = cpg_guidance_scale
+        self._cpg_guidance_clip = cpg_guidance_clip
+        self._metadata = {
+            **(metadata or {}),
+            "cpg": {
+                "negative_prompt": cpg_negative_prompt,
+                "guidance_scale": cpg_guidance_scale,
+                "guidance_clip": cpg_guidance_clip,
+            },
+        }
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
@@ -66,6 +92,19 @@ class Policy(BasePolicy):
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+        # Pop the CPG control keys (if present) before the transforms see the data. Falls back to
+        # the policy-level CPG configuration.
+        obs = dict(obs)
+        cpg_negative_prompt = obs.pop("cpg_negative_prompt", self._cpg_negative_prompt)
+        cpg_guidance_scale = obs.pop("cpg_guidance_scale", self._cpg_guidance_scale)
+        cpg_guidance_clip = obs.pop("cpg_guidance_clip", self._cpg_guidance_clip)
+
+        # Build the negative-prompt copy from the raw inputs before any transform runs.
+        neg_inputs = None
+        if cpg_negative_prompt:
+            neg_inputs = jax.tree.map(lambda x: x, obs)
+            neg_inputs["prompt"] = cpg_negative_prompt
+
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -86,6 +125,21 @@ class Policy(BasePolicy):
             if noise.ndim == 2:  # If noise is (action_horizon, action_dim), add batch dimension
                 noise = noise[None, ...]  # Make it (1, action_horizon, action_dim)
             sample_kwargs["noise"] = noise
+
+        if neg_inputs is not None:
+            # DeLock CPG: run the same observation through the transform pipeline with the negative
+            # (trained) prompt and pass it to sample_actions alongside the positive observation.
+            neg_inputs = self._input_transform(neg_inputs)
+            if self._is_pytorch_model:
+                neg_inputs = jax.tree.map(
+                    lambda x: torch.from_numpy(np.array(x)).to(self._pytorch_device)[None, ...], neg_inputs
+                )
+            else:
+                neg_inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], neg_inputs)
+            sample_kwargs["neg_observation"] = _model.Observation.from_dict(neg_inputs)
+            sample_kwargs["cpg_guidance_scale"] = float(cpg_guidance_scale)
+            if cpg_guidance_clip is not None and float(cpg_guidance_clip) >= 0:
+                sample_kwargs["cpg_guidance_clip"] = float(cpg_guidance_clip)
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()

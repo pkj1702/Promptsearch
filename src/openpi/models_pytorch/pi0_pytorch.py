@@ -374,13 +374,8 @@ class PI0Pytorch(nn.Module):
         return F.mse_loss(u_t, v_t, reduction="none")
 
     @torch.no_grad()
-    def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
-        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
-        bsize = observation.state.shape[0]
-        if noise is None:
-            actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
-            noise = self.sample_noise(actions_shape, device)
-
+    def _build_prefix_kv_cache(self, observation):
+        """Embed the prefix (images + language) of `observation` and return (pad_masks, kv_cache, state)."""
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
@@ -398,6 +393,35 @@ class PI0Pytorch(nn.Module):
             inputs_embeds=[prefix_embs, None],
             use_cache=True,
         )
+        return prefix_pad_masks, past_key_values, state
+
+    def sample_actions(
+        self,
+        device,
+        observation,
+        noise=None,
+        num_steps=10,
+        neg_observation=None,
+        cpg_guidance_scale: float = 1.0,
+        cpg_guidance_clip: float | None = None,
+    ) -> Tensor:
+        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)
+
+        If `neg_observation` is provided, applies DeLock-style Contrastive Prompt Guidance exactly as
+        the JAX `Pi0.sample_actions`: the policy is forwarded once per prompt (two prefix KV caches) at
+        every denoising step and the velocities are combined as `v = v_neg + w * (v_pos - v_neg)`
+        (`w = cpg_guidance_scale`); `cpg_guidance_clip = c` norm-caps the extrapolation term
+        `(w - 1) * (v_pos - v_neg)` at `c * ||v_pos||` per sample.
+        """
+        bsize = observation.state.shape[0]
+        if noise is None:
+            actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
+            noise = self.sample_noise(actions_shape, device)
+
+        prefix_pad_masks, past_key_values, state = self._build_prefix_kv_cache(observation)
+        use_cpg = neg_observation is not None
+        if use_cpg:
+            neg_prefix_pad_masks, neg_past_key_values, _ = self._build_prefix_kv_cache(neg_observation)
 
         dt = -1.0 / num_steps
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
@@ -413,6 +437,21 @@ class PI0Pytorch(nn.Module):
                 x_t,
                 expanded_time,
             )
+            if use_cpg:
+                v_neg = self.denoise_step(
+                    state,
+                    neg_prefix_pad_masks,
+                    neg_past_key_values,
+                    x_t,
+                    expanded_time,
+                )
+                if cpg_guidance_clip is None:
+                    v_t = v_neg + cpg_guidance_scale * (v_t - v_neg)
+                else:
+                    g = (cpg_guidance_scale - 1.0) * (v_t - v_neg)
+                    g_norm = torch.linalg.vector_norm(g, dim=(-2, -1), keepdim=True)
+                    v_norm = torch.linalg.vector_norm(v_t, dim=(-2, -1), keepdim=True)
+                    v_t = v_t + g * torch.clamp(cpg_guidance_clip * v_norm / (g_norm + 1e-8), max=1.0)
 
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t

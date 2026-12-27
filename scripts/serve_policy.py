@@ -46,6 +46,19 @@ class Args:
     # prompt.
     default_prompt: str | None = None
 
+    # If provided, enables DeLock contrastive prompt guidance (CPG): every request is evaluated
+    # under both the request's own (positive/novel) prompt and this negative (trained) prompt, and
+    # the flow-matching vector fields are combined as v_neg + w * (v_pos - v_neg). Clients can
+    # override per request via the "cpg_negative_prompt" / "cpg_guidance_scale" observation keys.
+    cpg_negative_prompt: str | None = None
+    # The CPG guidance scale w (w=1 is equivalent to standard inference with the positive prompt).
+    cpg_guidance_scale: float = 3.0
+    # If set, caps the norm of the CPG extrapolation term (w - 1) * (v_pos - v_neg) at this
+    # multiple of ||v_pos||, so guidance can steer but never dominate the positive prediction.
+    # Clients can override per request via the "cpg_guidance_clip" observation key (negative value
+    # disables clipping for that request). None (default) disables clipping.
+    cpg_guidance_clip: float | None = None
+
     # Port to serve the policy on.
     port: int = 8000
     # Record the policy's behavior for debugging.
@@ -90,7 +103,12 @@ def create_policy(args: Args) -> _policy.Policy:
     match args.policy:
         case Checkpoint():
             return _policy_config.create_trained_policy(
-                _config.get_config(args.policy.config), args.policy.dir, default_prompt=args.default_prompt
+                _config.get_config(args.policy.config),
+                args.policy.dir,
+                default_prompt=args.default_prompt,
+                cpg_negative_prompt=args.cpg_negative_prompt,
+                cpg_guidance_scale=args.cpg_guidance_scale,
+                cpg_guidance_clip=args.cpg_guidance_clip,
             )
         case Default():
             return create_default_policy(args.env, default_prompt=args.default_prompt)

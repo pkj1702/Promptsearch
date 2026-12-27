@@ -1,0 +1,17 @@
+name: pi05_droid
+model:
+  _target_: openpi.models.pi0_config.Pi0Config
+  action_horizon: 15
+  max_token_len: 200
+  pi05: true
+  discrete_state_input: true
+data:
+  _target_: openpi.training.config.SimpleDataConfig
+  assets:
+    _target_: openpi.training.config.AssetsConfig
+    asset_id: droid
+  base_config:
+    _target_: openpi.training.config.DataConfig
+    prompt_from_task: true
+  data_transforms:
+    _target_: openpi.training.config.DroidTransformFactory

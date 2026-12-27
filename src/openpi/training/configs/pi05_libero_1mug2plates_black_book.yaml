@@ -1,0 +1,36 @@
+# T6: a white mug, two plates and a standing book. Trained on "put white mug on left plate", searched for
+# "put white mug on right plate". 100 scripted demonstrations; examples/libero/t6_mug/collect_demos.py collects this kind.
+# Both camera views are used; see pi05_libero_1mug2plates_black_book_wrist for the wrist-only variant.
+name: pi05_libero_1mug2plates_black_book
+model:
+  _target_: openpi.models.pi0_config.Pi0Config
+  action_horizon: 10
+  max_token_len: 200
+  paligemma_variant: gemma_2b_lora
+  action_expert_variant: gemma_300m_lora
+  pi05: true
+  discrete_state_input: false
+weight_loader:
+  _target_: openpi.training.weight_loaders.CheckpointWeightLoader
+  params_path: gs://openpi-assets/checkpoints/pi05_base/params
+lr_schedule:
+  _target_: openpi.training.optimizer.CosineDecaySchedule
+  warmup_steps: 1000
+  peak_lr: 5.0e-05
+  decay_steps: 50000
+  decay_lr: 5.0e-05
+ema_decay: null
+data:
+  _target_: openpi.training.config.LeRobotLiberoDataConfig
+  repo_id: kyungjoon/1mug2plates_task_black_book
+  wrist_image_only: false
+  base_config:
+    _target_: openpi.training.config.DataConfig
+    prompt_from_task: true
+num_train_steps: 10000
+save_interval: 1000
+keep_period: 500
+# DeLock visual-encoder weight-drift regularization strength (lambda).
+visual_drift_reg: 0.1
+# Sets freeze_filter to model.get_freeze_filter() (LoRA finetuning: freeze base weights).
+freeze_filter_from_model: true

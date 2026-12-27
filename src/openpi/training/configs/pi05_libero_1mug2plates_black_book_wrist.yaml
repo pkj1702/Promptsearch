@@ -1,0 +1,10 @@
+# Wrist-only variant of pi05_libero_1mug2plates_black_book: the agent view is zeroed and masked, in training and inference.
+# This is the variant used in the T6 prompt search. `base:` replaces whole fields, so the data block is repeated here.
+base: pi05_libero_1mug2plates_black_book
+data:
+  _target_: openpi.training.config.LeRobotLiberoDataConfig
+  repo_id: kyungjoon/1mug2plates_task_black_book
+  wrist_image_only: true
+  base_config:
+    _target_: openpi.training.config.DataConfig
+    prompt_from_task: true

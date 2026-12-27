@@ -1,0 +1,28 @@
+name: t2_red_mug_groot
+server:
+  gpu: 0   # GPU that renders the simulator
+  port: 5555
+  checkpoint: checkpoints/groot/t2zw_green_mug_delock_lambda0.3/checkpoint-8000_merged   # LoRA-merged; its presence selects the GR00T backend
+  data_config: examples.Libero.custom_data_config:LiberoDataConfig
+eval:
+  bddl: examples/libero/t2_mug_zones/bddl/LIVING_ROOM_SCENE_T2ZW_put_red_mug_on_plate.bddl
+  init_states: examples/libero/t2_mug_zones/init_states/T2ZW_eval_init_states.npy
+  objects: examples/libero/t2_mug_zones/t2zw_objects.py
+  author_obs: false   # true: joint-position state instead of the end-effector pose
+  init_state_index: 3
+  num_trials: 10   # rollouts per prompt
+  base_prompt: put red mug on plate
+  negative_prompt: put green mug on plate   # the instruction the checkpoint was trained on
+  guidance_scale: 2.5   # CPG scale w; 1.0 = no CPG
+search:
+  threshold: 0.7
+  max_prompts: 20   # base prompt included
+  exploit_batch: 4
+  early_stop_after: null
+  stop_on_hit: false   # spend the whole budget even after a prompt reaches the threshold
+  parallel_workers: 2   # prompts rolled out at the same time
+vlm:
+  model: gpt-6-sol
+  api_key_env: OPENAI_API_KEY
+  api_base: https://api.openai.com/v1
+  max_completion_tokens: 4096

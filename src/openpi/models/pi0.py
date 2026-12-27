@@ -221,8 +221,30 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        neg_observation: _model.Observation | None = None,
+        cpg_guidance_scale: float | at.Float[at.Array, ""] = 1.0,
+        cpg_guidance_clip: float | at.Float[at.Array, ""] | None = None,
     ) -> _model.Actions:
+        """Samples actions with flow matching.
+
+        If `neg_observation` is provided, applies DeLock-style Contrastive Prompt Guidance
+        (arXiv:2604.23121): `observation` carries the positive (novel) prompt and `neg_observation`
+        the negative (trained) prompt; both must be identical except for the tokenized prompt. At
+        every denoising step the policy is forwarded once per prompt and the vector fields are
+        combined as `v = v_neg + w * (v_pos - v_neg)` with `w = cpg_guidance_scale` (w=1 recovers
+        standard inference with the positive prompt).
+
+        If `cpg_guidance_clip = c` is set, the CPG extrapolation is norm-capped: writing the
+        combination as `v = v_pos + (w - 1) * (v_pos - v_neg)`, the correction term's Frobenius
+        norm (per sample, over the whole action chunk) is clipped to at most `c * ||v_pos||`. This
+        keeps guidance from dominating the positive prediction when the two prompts share behavior
+        (e.g. the placement phase of pick-and-place), while leaving small, well-aligned corrections
+        untouched. `c = None` disables clipping (plain CPG); `c = 0` recovers w=1.
+        """
         observation = _model.preprocess_observation(None, observation, train=False)
+        use_cpg = neg_observation is not None
+        if use_cpg:
+            neg_observation = _model.preprocess_observation(None, neg_observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
@@ -230,43 +252,64 @@ class Pi0(_model.BaseModel):
         if noise is None:
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
-        # first fill KV cache with a forward pass of the prefix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        def embed_prefix_kv_cache(obs):
+            # fill KV cache with a forward pass of the prefix
+            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(obs)
+            prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+            positions = jnp.cumsum(prefix_mask, axis=1) - 1
+            _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+            return prefix_tokens, prefix_mask, kv_cache
 
-        def step(carry):
-            x_t, time = carry
+        prefix_tokens, prefix_mask, kv_cache = embed_prefix_kv_cache(observation)
+        if use_cpg:
+            neg_prefix_tokens, neg_prefix_mask, neg_kv_cache = embed_prefix_kv_cache(neg_observation)
+
+        def compute_v_t(obs, cur_prefix_tokens, cur_prefix_mask, cur_kv_cache, x_t, time):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
+                obs, x_t, jnp.broadcast_to(time, batch_size)
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
             suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
             # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
             # prefix tokens
-            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            prefix_attn_mask = einops.repeat(cur_prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
             # `combined_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
             # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
             full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
             assert full_attn_mask.shape == (
                 batch_size,
                 suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
+                cur_prefix_tokens.shape[1] + suffix_tokens.shape[1],
             )
             # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+            positions = jnp.sum(cur_prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
             (prefix_out, suffix_out), _ = self.PaliGemma.llm(
                 [None, suffix_tokens],
                 mask=full_attn_mask,
                 positions=positions,
-                kv_cache=kv_cache,
+                kv_cache=cur_kv_cache,
                 adarms_cond=[None, adarms_cond],
             )
             assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+        def step(carry):
+            x_t, time = carry
+            v_t = compute_v_t(observation, prefix_tokens, prefix_mask, kv_cache, x_t, time)
+            if use_cpg:
+                # Contrastive prompt guidance: v = v_neg + w * (v_pos - v_neg).
+                v_neg = compute_v_t(neg_observation, neg_prefix_tokens, neg_prefix_mask, neg_kv_cache, x_t, time)
+                if cpg_guidance_clip is None:
+                    v_t = v_neg + cpg_guidance_scale * (v_t - v_neg)
+                else:
+                    # Equivalent form v_pos + (w - 1) * (v_pos - v_neg), with the correction term
+                    # norm-capped at clip * ||v_pos|| per sample (see docstring).
+                    g = (cpg_guidance_scale - 1.0) * (v_t - v_neg)
+                    g_norm = jnp.linalg.norm(g, axis=(-2, -1), keepdims=True)
+                    v_norm = jnp.linalg.norm(v_t, axis=(-2, -1), keepdims=True)
+                    v_t = v_t + g * jnp.minimum(1.0, cpg_guidance_clip * v_norm / (g_norm + 1e-8))
 
             return x_t + dt * v_t, time + dt
 

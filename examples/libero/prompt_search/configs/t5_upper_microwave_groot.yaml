@@ -1,0 +1,28 @@
+name: t5_upper_microwave_groot
+server:
+  gpu: 0   # GPU that renders the simulator
+  port: 5555
+  checkpoint: checkpoints/groot/t5_lower_microwave_delock_twoview_lambda0.03/checkpoint-1000_merged   # LoRA-merged; its presence selects the GR00T backend
+  data_config: examples.Libero.custom_data_config:LiberoDataConfig
+eval:
+  bddl: examples/libero/t5_microwave/bddl/KITCHEN_SCENE_T5_VIDEO_open_upper_microwave.bddl
+  init_states: examples/libero/t5_microwave/init_states/T5_video_eval_init_states.npy
+  objects: examples/libero/t5_microwave/t5_author_objects.py
+  author_obs: true   # true: joint-position state instead of the end-effector pose
+  init_state_index: 0
+  num_trials: 10   # rollouts per prompt
+  base_prompt: open upper microwave
+  negative_prompt: open lower microwave   # the instruction the checkpoint was trained on
+  guidance_scale: 3.0   # CPG scale w; 1.0 = no CPG
+search:
+  threshold: 0.7
+  max_prompts: 20   # base prompt included
+  exploit_batch: 4
+  early_stop_after: null
+  stop_on_hit: false   # spend the whole budget even after a prompt reaches the threshold
+  parallel_workers: 2   # prompts rolled out at the same time
+vlm:
+  model: gpt-6-sol
+  api_key_env: OPENAI_API_KEY
+  api_base: https://api.openai.com/v1
+  max_completion_tokens: 4096

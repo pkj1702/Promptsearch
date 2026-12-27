@@ -1,0 +1,42 @@
+# Real robot (xArm 7): trained on "put red bird in black basket", searched for "put red bird in gray bowl".
+# 50 teleoperated demonstrations, top and wrist camera: https://huggingface.co/datasets/pkj1702/put_bird_in_basket
+#
+# Dataset layout: state (7) = x, y, z (mm), rotation vector relative to the home pose (rad), gripper; action (7) = translation
+# delta (mm), rotation delta (rad), gripper target (absolute); 10 Hz, so action_horizon 10 is one second. Frames without motion are
+# dropped and the rotation deltas (sensor jitter in these fixed-wrist tasks) are set to zero. The keys match LIBERO's, so the
+# LIBERO data config is reused: top camera -> base_0_rgb, wrist camera -> left_wrist_0_rgb.
+name: pi05_icon_arm_bird_in_basket_delock
+model:
+  _target_: openpi.models.pi0_config.Pi0Config
+  action_horizon: 10
+  max_token_len: 200
+  paligemma_variant: gemma_2b_lora
+  action_expert_variant: gemma_300m_lora
+  pi05: true
+  discrete_state_input: false
+weight_loader:
+  _target_: openpi.training.weight_loaders.CheckpointWeightLoader
+  params_path: gs://openpi-assets/checkpoints/pi05_base/params
+lr_schedule:
+  _target_: openpi.training.optimizer.CosineDecaySchedule
+  warmup_steps: 1000 # 10% of num_train_steps, matching the paper's ratio (1k/10k)
+  peak_lr: 5.0e-05
+  decay_steps: 50000
+  decay_lr: 5.0e-05
+ema_decay: null
+data:
+  _target_: openpi.training.config.LeRobotLiberoDataConfig
+  repo_id: kyungjoon/icon_arm_bird_in_basket
+  base_config:
+    _target_: openpi.training.config.DataConfig
+    prompt_from_task: true
+# Paper setup: 10k steps at batch 32.
+num_train_steps: 10000
+save_interval: 1000
+keep_period: 500
+# Weight-drift regularization strength (lambda). Set to null for the
+# "DeLock w/o Vis-Reg" ablation, or use --freeze-visual-encoder (with
+# --visual-drift-reg None) for the frozen-encoder ablation.
+visual_drift_reg: 0.1
+# Sets freeze_filter to model.get_freeze_filter() (LoRA finetuning: freeze base weights).
+freeze_filter_from_model: true

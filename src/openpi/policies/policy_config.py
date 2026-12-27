@@ -22,6 +22,9 @@ def create_trained_policy(
     default_prompt: str | None = None,
     norm_stats: dict[str, transforms.NormStats] | None = None,
     pytorch_device: str | None = None,
+    cpg_negative_prompt: str | None = None,
+    cpg_guidance_scale: float = 3.0,
+    cpg_guidance_clip: float | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
 
@@ -37,6 +40,11 @@ def create_trained_policy(
             from the checkpoint directory.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
+        cpg_negative_prompt: If set, enables DeLock contrastive prompt guidance with this negative
+            (trained) prompt. See `Policy` for details. JAX models only.
+        cpg_guidance_scale: The CPG guidance scale w.
+        cpg_guidance_clip: If set, caps the norm of the CPG extrapolation term at this multiple of
+            ||v_pos||. See `Policy` / `Pi0.sample_actions` for details. None disables clipping.
 
     Note:
         The function automatically detects whether the model is PyTorch-based by checking for the
@@ -91,4 +99,7 @@ def create_trained_policy(
         metadata=train_config.policy_metadata,
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
+        cpg_negative_prompt=cpg_negative_prompt,
+        cpg_guidance_scale=cpg_guidance_scale,
+        cpg_guidance_clip=cpg_guidance_clip,
     )

@@ -1,0 +1,19 @@
+name: pi05_aloha
+model:
+  _target_: openpi.models.pi0_config.Pi0Config
+  max_token_len: 200
+  pi05: true
+  discrete_state_input: true
+data:
+  _target_: openpi.training.config.LeRobotAlohaDataConfig
+  assets:
+    _target_: openpi.training.config.AssetsConfig
+    asset_id: trossen
+policy_metadata:
+  reset_pose:
+  - 0
+  - -1.5
+  - 1.5
+  - 0
+  - 0
+  - 0

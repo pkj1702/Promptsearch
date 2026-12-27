@@ -1,0 +1,29 @@
+# Trained on "put left cup to box"; goal: the right one of two identical cups. The left cup in the box is a failure.
+# Budget: the base prompt + 8 design prompts (4 axes x 2) + 2 exploit rounds of 2, five episodes each. A prompt with at least
+# 3/5 gets five more, so a prompt that reaches the threshold has at least 7/10.
+name: right_cup_to_box
+server:
+  gpu: 0   # --gpu overrides
+  launcher: $RLINF_ROOT/examples/embodiment/search_icon_arm_left_cup_box.sh
+eval:
+  step: 3000   # --step overrides
+  guidance_scale: 2.0   # CPG scale, --w overrides (1.0 = no CPG)
+  base_prompt: put right cup to box
+  negative_prompt: put left cup to box   # the instruction the checkpoint was trained on
+  num_trials: 5
+search:
+  threshold: 0.7
+  max_prompts: 13
+  num_axes: 4
+  exploit_batch: 2
+  extra_trials: 5
+  extra_min_successes: 3
+  stop_on_hit: false   # spend the whole budget even after a prompt reaches the threshold
+  remeasure_margin: 0.0   # extra_trials is used instead of the simulation's re-measurement
+  revisit_margin: 0.0
+  parallel_workers: 1
+vlm:
+  model: gpt-6-sol
+  api_key_env: OPENAI_API_KEY
+  api_base: https://api.openai.com/v1
+  max_completion_tokens: 4096

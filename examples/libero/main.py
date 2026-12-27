@@ -2,7 +2,12 @@ import collections
 import dataclasses
 import logging
 import math
+import os
 import pathlib
+
+import egl_device
+
+egl_device.sync_egl_device_with_cuda()  # must run before libero/robosuite import mujoco
 
 import imageio
 from libero.libero import benchmark
@@ -216,4 +221,5 @@ def _quat2axisangle(quat):
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    logging.info(f"MUJOCO_EGL_DEVICE_ID={os.environ.get('MUJOCO_EGL_DEVICE_ID')}")
     tyro.cli(eval_libero)

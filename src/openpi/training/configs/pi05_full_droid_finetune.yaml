@@ -1,0 +1,30 @@
+name: pi05_full_droid_finetune
+model:
+  _target_: openpi.models.pi0_config.Pi0Config
+  action_horizon: 16
+  max_token_len: 200
+  pi05: true
+  discrete_state_input: true
+weight_loader:
+  _target_: openpi.training.weight_loaders.CheckpointWeightLoader
+  params_path: gs://openpi-assets/checkpoints/pi05_base/params
+lr_schedule:
+  _target_: openpi.training.optimizer.CosineDecaySchedule
+  peak_lr: 5.0e-05
+  decay_steps: 1000000
+  decay_lr: 5.0e-05
+data:
+  _target_: openpi.training.config.RLDSDroidDataConfig
+  repo_id: droid
+  assets:
+    _target_: openpi.training.config.AssetsConfig
+    assets_dir: gs://openpi-assets/checkpoints/pi05_base/assets/
+    asset_id: droid
+  rlds_data_dir: /mnt/pi-data/kevin
+  action_space:
+    _ref_: openpi.training.droid_rlds_dataset.DroidActionSpace.JOINT_POSITION
+batch_size: 256
+num_workers: 0
+num_train_steps: 100000
+save_interval: 5000
+keep_period: 10000

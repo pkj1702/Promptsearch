@@ -1,0 +1,28 @@
+name: t6_right_plate_pi05
+server:
+  gpu: 0   # GPU that renders the simulator
+  port: 8000
+  policy_config: pi05_libero_1mug2plates_black_book_wrist
+  policy_dir: checkpoints/pi05_libero_1mug2plates_black_book_wrist/run1/6000
+eval:
+  bddl: examples/libero/t6_mug/bddl/LIVING_ROOM_SCENE_T6_put_mug_on_right_plate.bddl
+  init_states: examples/libero/t6_mug/init_states/T6_eval_init_states.npy
+  objects: examples/libero/t6_mug/t6_objects.py
+  author_obs: false   # true: joint-position state instead of the end-effector pose
+  init_state_index: 55
+  num_trials: 10   # rollouts per prompt
+  base_prompt: put white mug on right plate
+  negative_prompt: put white mug on left plate   # the instruction the checkpoint was trained on
+  guidance_scale: 2.25   # CPG scale w; 1.0 = no CPG
+search:
+  threshold: 0.7
+  max_prompts: 20   # base prompt included
+  exploit_batch: 4
+  early_stop_after: null
+  stop_on_hit: false   # spend the whole budget even after a prompt reaches the threshold
+  parallel_workers: 2   # prompts rolled out at the same time
+vlm:
+  model: gpt-6-sol
+  api_key_env: OPENAI_API_KEY
+  api_base: https://api.openai.com/v1
+  max_completion_tokens: 4096

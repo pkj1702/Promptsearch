@@ -1,0 +1,28 @@
+name: t1_milk_in_basket_groot
+server:
+  gpu: 0   # GPU that renders the simulator
+  port: 5555
+  checkpoint: checkpoints/groot/t1s_orange_juice_delock_lambda0.3/checkpoint-2500_merged   # LoRA-merged; its presence selects the GR00T backend
+  data_config: examples.Libero.custom_data_config:LiberoDataConfig
+eval:
+  bddl: examples/libero/t1_milk_oj/bddl/T1S_put_milk_in_basket.bddl
+  init_states: examples/libero/t1_milk_oj/init_states/T1S_eval_init_states.npy
+  objects: examples/libero/t1_milk_oj/t1_objects.py
+  author_obs: false   # true: joint-position state instead of the end-effector pose
+  init_state_index: 21
+  num_trials: 10   # rollouts per prompt
+  base_prompt: put milk in basket
+  negative_prompt: put orange juice in basket   # the instruction the checkpoint was trained on
+  guidance_scale: 2.5   # CPG scale w; 1.0 = no CPG
+search:
+  threshold: 0.7
+  max_prompts: 20   # base prompt included
+  exploit_batch: 4
+  early_stop_after: null
+  stop_on_hit: false   # spend the whole budget even after a prompt reaches the threshold
+  parallel_workers: 2   # prompts rolled out at the same time
+vlm:
+  model: gpt-6-sol
+  api_key_env: OPENAI_API_KEY
+  api_base: https://api.openai.com/v1
+  max_completion_tokens: 4096

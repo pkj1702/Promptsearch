@@ -1,0 +1,63 @@
+--- a/rlinf/envs/icon_arm/icon_arm_env.py
++++ b/rlinf/envs/icon_arm/icon_arm_env.py
+@@ -38,6 +38,7 @@
+ """
+ 
+ import copy
++import json
+ import time
+ from typing import Any, Optional
+ 
+@@ -73,6 +74,10 @@
+         self.max_episode_steps = int(cfg.max_episode_steps)
+         self.reward_coef = float(cfg.get("reward_coef", 1.0))
+         self.task_descriptions = [str(cfg.task_description)]
++        # Optional JSON file {"prompt", "iteration", "rollout"} re-read at every reset: lets
++        # examples/embodiment/serve_eval_icon_arm.py change the prompt without reloading the policy.
++        self.prompt_file = cfg.get("prompt_file", None)
++        self._file_tag: Optional[dict[str, Any]] = None
+         self.episodes_per_iteration = int(cfg.get("episodes_per_iteration", 0) or 0)
+         self.pde = None  # EnvWorker._pde_finish_iteration looks for this attribute
+         self._is_start = True
+@@ -162,7 +167,15 @@
+ 
+     # -- episode control ------------------------------------------------------
+ 
++    def _read_prompt_file(self):
++        if self.prompt_file:
++            with open(self.prompt_file) as f:
++                self._file_tag = json.load(f)
++            self.task_descriptions = [str(self._file_tag["prompt"])]
++
+     def _episode_tag(self) -> dict[str, Any]:
++        if self._file_tag is not None:
++            return {k: self._file_tag[k] for k in ("prompt", "iteration", "rollout")}
+         tag: dict[str, Any] = {"prompt": self.task_descriptions[0]}
+         if self.episodes_per_iteration > 0:
+             n = self._episode_count
+@@ -177,6 +190,7 @@
+             # The previous episode was cut by the end of its rollout epoch without a
+             # verdict (cannot happen when max_steps_per_rollout_epoch == max_episode_steps).
+             self._end_episode("cut_by_rollout_epoch", success=False)
++        self._read_prompt_file()
+         # reset() blocks until the operator has reset the scene. A fault while homing is
+         # reported and retried: the trainer should wait for the operator, not die.
+         while True:
+--- a/examples/embodiment/eval_icon_arm_bird_bowl.sh
++++ b/examples/embodiment/eval_icon_arm_bird_bowl.sh
+@@ -9,6 +9,7 @@
+ #               or "base" (default) for the original converted checkpoint the training started from.
+ #   CONFIG=<config name>  evaluate another icon-arm training config (default: the bird -> bowl one), e.g.
+ #               CONFIG=icon_arm_orange_plate_ppo_openpi_pi05_wide_cpg_neg_w1.5
++#   EVAL_ENTRY=<script>   entry point instead of eval_embodied_agent.py (serve_eval_icon_arm.py: prompt search).
+ # Result: EVAL_METRICS line + <log dir>/eval_result.json; per-episode lines in the robot PC's episodes.jsonl.
+ N=${1:?usage: eval_icon_arm_bird_bowl.sh <episodes> [checkpoint|base] [hydra overrides...]}
+ CKPT=${2:-base}
+@@ -25,6 +26,6 @@
+     TAG=$(echo "$CKPT" | grep -o "global_step_[0-9]*" | head -1); TAG=${TAG:-ckpt}
+ fi
+ export LOG_DIR=${LOG_DIR:-"$(dirname "$(dirname "$HERE")")/logs/$(date +'%Y%m%d-%H:%M:%S')-${CONFIG:-icon_arm_bird_bowl}_eval_${TAG}"}
+-ENTRY=eval_embodied_agent.py exec bash "$HERE/run_icon_arm_bird_bowl_ppo.sh" "${CONFIG:-}" \
++ENTRY=${EVAL_ENTRY:-eval_embodied_agent.py} exec bash "$HERE/run_icon_arm_bird_bowl_ppo.sh" "${CONFIG:-}" \
+     runner.only_eval=True algorithm.eval_rollout_epoch=$N env.eval.episodes_per_iteration=$N \
+     +env.eval.task_suite_name=icon_arm $CKPT_OVERRIDE "$@"

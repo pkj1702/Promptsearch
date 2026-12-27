@@ -1,0 +1,15 @@
+name: pi0_fast_droid
+model:
+  _target_: openpi.models.pi0_fast.Pi0FASTConfig
+  action_dim: 8
+  action_horizon: 10
+data:
+  _target_: openpi.training.config.SimpleDataConfig
+  assets:
+    _target_: openpi.training.config.AssetsConfig
+    asset_id: droid
+  base_config:
+    _target_: openpi.training.config.DataConfig
+    prompt_from_task: true
+  data_transforms:
+    _target_: openpi.training.config.DroidTransformFactory

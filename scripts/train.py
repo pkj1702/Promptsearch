@@ -81,10 +81,29 @@ def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shap
     )
 
 
+# Matches the visual encoder parameters (e.g. "PaliGemma/img/...") for the DeLock weight-drift
+# regularization. Must select the same leaves from `nnx.state(model)` and from the loaded checkpoint.
+VISUAL_ENCODER_FILTER = _config.VISUAL_ENCODER_FILTER
+
+
+def _extract_visual_ref_params(params: at.Params) -> at.Params:
+    """Extracts the pretrained visual encoder params used as the frozen reference for the DeLock
+    weight-drift regularization."""
+    flat = traverse_util.flatten_dict(params)
+    vis_flat = {
+        k: jnp.asarray(v, dtype=jnp.float32)
+        for k, v in flat.items()
+        if VISUAL_ENCODER_FILTER(k, v) and not isinstance(v, jax.ShapeDtypeStruct)
+    }
+    if not vis_flat:
+        raise ValueError("visual_drift_reg is set, but no visual encoder params were loaded by the weight loader.")
+    return traverse_util.unflatten_dict(vis_flat)
+
+
 @at.typecheck
 def init_train_state(
     config: _config.TrainConfig, init_rng: at.KeyArrayLike, mesh: jax.sharding.Mesh, *, resume: bool
-) -> tuple[training_utils.TrainState, Any]:
+) -> tuple[training_utils.TrainState, Any, at.Params | None]:
     tx = _optimizer.create_optimizer(config.optimizer, config.lr_schedule, weight_decay_mask=None)
 
     def init(rng: at.KeyArrayLike, partial_params: at.Params | None = None) -> training_utils.TrainState:
@@ -101,7 +120,9 @@ def init_train_state(
 
         params = nnx.state(model)
         # Convert frozen params to bfloat16.
-        params = nnx_utils.state_map(params, config.freeze_filter, lambda p: p.replace(p.value.astype(jnp.bfloat16)))
+        params = nnx_utils.state_map(
+            params, config.effective_freeze_filter, lambda p: p.replace(p.value.astype(jnp.bfloat16))
+        )
 
         return training_utils.TrainState(
             step=0,
@@ -116,11 +137,24 @@ def init_train_state(
     train_state_shape = jax.eval_shape(init, init_rng)
     state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=True)
 
+    replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
     if resume:
-        return train_state_shape, state_sharding
+        # The weights are restored from the checkpoint, but the DeLock reference must still be the
+        # *pretrained* visual encoder weights, so load them from the weight loader.
+        vis_ref_params = None
+        if config.visual_drift_reg is not None:
+            loaded_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
+            vis_ref_params = jax.device_put(_extract_visual_ref_params(loaded_params), replicated_sharding)
+        return train_state_shape, state_sharding, vis_ref_params
 
     partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
-    replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    # Extract (and copy to device) the visual encoder reference params *before* `init` donates the
+    # partial params buffer.
+    vis_ref_params = None
+    if config.visual_drift_reg is not None:
+        vis_ref_params = jax.device_put(_extract_visual_ref_params(partial_params), replicated_sharding)
 
     # Initialize the train state and mix in the partial params.
     train_state = jax.jit(
@@ -130,7 +164,7 @@ def init_train_state(
         out_shardings=state_sharding,
     )(init_rng, partial_params)
 
-    return train_state, state_sharding
+    return train_state, state_sharding, vis_ref_params
 
 
 @at.typecheck
@@ -139,6 +173,7 @@ def train_step(
     rng: at.KeyArrayLike,
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
+    vis_ref_params: at.Params | None = None,
 ) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
     model = nnx.merge(state.model_def, state.params)
     model.train()
@@ -148,14 +183,29 @@ def train_step(
         model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
     ):
         chunked_loss = model.compute_loss(rng, observation, actions, train=True)
-        return jnp.mean(chunked_loss)
+        loss = jnp.mean(chunked_loss)
+        aux = {}
+        if config.visual_drift_reg is not None:
+            # DeLock: L2 weight-drift penalty keeping the visual encoder close to its pretrained weights.
+            vis_params = nnx.state(model, nnx.All(nnx.Param, VISUAL_ENCODER_FILTER)).to_pure_dict()
+            drift = jax.tree.reduce(
+                jnp.add,
+                jax.tree.map(
+                    lambda p, ref: jnp.sum(jnp.square(p.astype(jnp.float32) - ref)), vis_params, vis_ref_params
+                ),
+            )
+            aux = {"bc_loss": loss, "vis_drift": drift, "vis_reg_loss": config.visual_drift_reg * drift}
+            loss = loss + config.visual_drift_reg * drift
+        return loss, aux
 
     train_rng = jax.random.fold_in(rng, state.step)
     observation, actions = batch
 
     # Filter out frozen params.
     diff_state = nnx.DiffState(0, config.trainable_filter)
-    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
+    (loss, aux), grads = nnx.value_and_grad(loss_fn, argnums=diff_state, has_aux=True)(
+        model, train_rng, observation, actions
+    )
 
     params = state.params.filter(config.trainable_filter)
     updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
@@ -185,6 +235,7 @@ def train_step(
     )
     info = {
         "loss": loss,
+        **aux,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),
     }
@@ -233,16 +284,18 @@ def main(config: _config.TrainConfig):
     ]
     wandb.log({"camera_views": images_to_log}, step=0)
 
-    train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+    train_state, train_state_sharding, vis_ref_params = init_train_state(config, init_rng, mesh, resume=resuming)
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
     if resuming:
-        train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
+        train_state = _checkpoints.restore_state(
+            checkpoint_manager, train_state, data_loader, sharding_tree=train_state_sharding
+        )
 
     ptrain_step = jax.jit(
         functools.partial(train_step, config),
-        in_shardings=(replicated_sharding, train_state_sharding, data_sharding),
+        in_shardings=(replicated_sharding, train_state_sharding, data_sharding, replicated_sharding),
         out_shardings=(train_state_sharding, replicated_sharding),
         donate_argnums=(1,),
     )
@@ -258,7 +311,7 @@ def main(config: _config.TrainConfig):
     infos = []
     for step in pbar:
         with sharding.set_mesh(mesh):
-            train_state, info = ptrain_step(train_rng, train_state, batch)
+            train_state, info = ptrain_step(train_rng, train_state, batch, vis_ref_params)
         infos.append(info)
         if step % config.log_interval == 0:
             stacked_infos = common_utils.stack_forest(infos)

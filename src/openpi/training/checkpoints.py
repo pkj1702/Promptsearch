@@ -91,18 +91,39 @@ def restore_state(
     state: training_utils.TrainState,
     data_loader: _data_loader.DataLoader,
     step: int | None = None,
+    *,
+    sharding_tree: training_utils.TrainState | None = None,
 ) -> training_utils.TrainState:
     del data_loader
 
     with at.disable_typechecking():
         # Split params that can be used for inference into a separate item.
         train_state, params = _split_params(state)
+        # `sharding_tree` (same structure as `state`, e.g. train.py's `train_state_sharding`): restore every array
+        # with the sharding of the CURRENT mesh. Without it orbax rebuilds the sharding stored in the checkpoint,
+        # which only works on the device set the checkpoint was saved with: a 3-GPU checkpoint resumed on 1 GPU
+        # fails with "sharding passed to deserialization should be specified ... Got None". On resume `state` holds
+        # ShapeDtypeStructs (jax.eval_shape), so the shardings cannot be read off it.
+        restore_kwargs = None
+        if sharding_tree is not None:
+            train_state_sharding, params_sharding = _split_params(sharding_tree)
+            restore_kwargs = {
+                "train_state": {
+                    "restore_args": ocp.checkpoint_utils.construct_restore_args(train_state, train_state_sharding)
+                },
+                "params": {
+                    "restore_args": ocp.checkpoint_utils.construct_restore_args(
+                        {"params": params}, {"params": params_sharding}
+                    )
+                },
+            }
         restored = checkpoint_manager.restore(
             step,
             items={
                 "train_state": train_state,
                 "params": {"params": params},
             },
+            restore_kwargs=restore_kwargs,
         )
     return _merge_params(restored["train_state"], restored["params"])
 

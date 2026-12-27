@@ -1,0 +1,15 @@
+name: pi0_aloha_tupperware
+data:
+  _target_: openpi.training.config.LeRobotAlohaDataConfig
+  assets:
+    _target_: openpi.training.config.AssetsConfig
+    asset_id: trossen
+  default_prompt: open the tupperware and put the food on the plate
+policy_metadata:
+  reset_pose:
+  - 0
+  - -1.5
+  - 1.5
+  - 0
+  - 0
+  - 0

@@ -1,8 +1,11 @@
 # Data directories.
-assets/
+/assets/
 checkpoints/
 data/
 wandb/
+logs/
+*.hdf5
+examples/libero/**/demos/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

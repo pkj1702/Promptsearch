@@ -1,0 +1,28 @@
+name: t3_gray_on_white_groot
+server:
+  gpu: 0   # GPU that renders the simulator
+  port: 5555
+  checkpoint: checkpoints/groot/t3_white_bowl_on_gray_delock_lambda0.03/checkpoint-3000_merged   # LoRA-merged; its presence selects the GR00T backend
+  data_config: examples.Libero.custom_data_config:LiberoDataConfig
+eval:
+  bddl: examples/libero/t3_bowl_stack/bddl/KITCHEN_SCENE_T3_stack_gray_bowl_on_white_bowl.bddl
+  init_states: examples/libero/t3_bowl_stack/init_states/T3_eval_init_states.npy
+  objects: examples/libero/t3_bowl_stack/t3_objects.py
+  author_obs: false   # true: joint-position state instead of the end-effector pose
+  init_state_index: 12
+  num_trials: 10   # rollouts per prompt
+  base_prompt: stack gray bowl on white bowl
+  negative_prompt: stack white bowl on gray bowl   # the instruction the checkpoint was trained on
+  guidance_scale: 3.0   # CPG scale w; 1.0 = no CPG
+search:
+  threshold: 0.7
+  max_prompts: 20   # base prompt included
+  exploit_batch: 4
+  early_stop_after: null
+  stop_on_hit: false   # spend the whole budget even after a prompt reaches the threshold
+  parallel_workers: 2   # prompts rolled out at the same time
+vlm:
+  model: gpt-6-sol
+  api_key_env: OPENAI_API_KEY
+  api_base: https://api.openai.com/v1
+  max_completion_tokens: 4096
