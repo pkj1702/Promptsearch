@@ -35,6 +35,7 @@ import copy
 import json
 import os
 import re
+import signal
 import sys
 import time
 
@@ -57,6 +58,10 @@ DEFAULT_OUT_ROOT = os.path.expanduser("~/icon_arm_data/raw")
 
 class StreamStalled(RuntimeError):
     """A camera or robot_state stream went quiet mid-episode."""
+
+
+class _StopRequested(Exception):
+    """The operator pressed Ctrl-C while an episode was recording."""
 
 
 class OpenPiRecorder(Node):
@@ -154,7 +159,7 @@ class OpenPiRecorder(Node):
         self.rgb_images = {}
         self.received_robot_state = False
 
-    def _next_sample(self, stall_timeout_s: float = 5.0):
+    def _next_sample(self, stall_timeout_s: float = 5.0, should_stop=None):
         """Wait until the robot state AND every camera have a *new* frame.
 
         This is what keeps observation/action pairs tight, and it is the same
@@ -168,6 +173,8 @@ class OpenPiRecorder(Node):
         deadline = time.monotonic() + stall_timeout_s
         while (not self.received_robot_state) or (len(self.rgb_images) < len(self.cameras)):
             rclpy.spin_once(self, timeout_sec=0.1)
+            if should_stop is not None and should_stop():
+                raise _StopRequested
             if time.monotonic() > deadline:
                 missing = [c for c in self.cameras if c not in self.rgb_images]
                 raise StreamStalled(
@@ -195,10 +202,26 @@ class OpenPiRecorder(Node):
         n_gripper_stale = 0  # cache older than one record period -- driver busy
         stale_age_ns = int(1e9 / self.record_hz)
 
+        # Ctrl-C only sets a flag while recording; the loop checks it between
+        # callbacks. Letting KeyboardInterrupt fire inside rclpy.spin_once can land
+        # between a callback group's beginning_execution and ending_execution (the
+        # window is wide while a 640x480 image is being taken), which leaves the
+        # group marked busy forever: every later episode then gets no camera or
+        # robot_state callbacks at all and dies with "stream stalled".
+        stop_requested = False
+
+        def _on_sigint(signum, frame):
+            nonlocal stop_requested
+            stop_requested = True
+
+        prev_sigint = signal.signal(signal.SIGINT, _on_sigint)
+
         self.flush()
         try:
             while True:
-                robot_state, images = self._next_sample()
+                if stop_requested:
+                    raise _StopRequested
+                robot_state, images = self._next_sample(should_stop=lambda: stop_requested)
                 gripper = self._latest_gripper
                 now_ns = self.get_clock().now().nanoseconds
 
@@ -236,11 +259,13 @@ class OpenPiRecorder(Node):
                 else:
                     # Fell behind -- drop the missed slot, resync from now.
                     next_deadline = time.monotonic() + period
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, _StopRequested):
             self.get_logger().info("stopped by operator")
         except StreamStalled as e:
             self.get_logger().error(f"stream stalled: {e}")
             return {"_stalled": True}
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
 
         n = len(state)
         if n == 0:
@@ -301,6 +326,9 @@ def save_episode(task_dir: str, traj_id: int, arrays: dict, task: task_registry.
         "num_frames": int(arrays["state"].shape[0]),
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "operator": os.environ.get("ICON_OPERATOR", ""),
+        # Free-text label for how this batch was collected (e.g. "wide apple initial
+        # position range"), so batches of the same task stay distinguishable.
+        "note": os.environ.get("ICON_NOTE", ""),
     }
     with open(os.path.join(rollout_dir, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
@@ -354,6 +382,8 @@ def main():
         node.get_logger().info(f"prompt   : {task.instruction!r}")
         node.get_logger().info(f"cameras  : {cameras}")
         node.get_logger().info(f"out dir  : {task_dir}")
+        if os.environ.get("ICON_NOTE"):
+            node.get_logger().info(f"note     : {os.environ['ICON_NOTE']!r}")
         node.wait_for_streams()
 
         traj_id = next_traj_id(task_dir)

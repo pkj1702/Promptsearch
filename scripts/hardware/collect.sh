@@ -3,7 +3,14 @@
 #
 #   ./collect.sh pretrain          # all 6 pretrain tasks
 #   ./collect.sh finetune          # all 2 finetune tasks
+#   ./collect.sh kyungjoon         # standalone SFT demos (put_bird_in_basket)
 #   ./collect.sh pretrain push_bin_left    # just one task
+#
+# A batch collected under different conditions (e.g. a wider range of initial object
+# positions) keeps the same task name and instruction; give it its own raw root and a
+# note, which is written into every episode's meta.json:
+#   ICON_RAW_ROOT=~/icon_arm_data/raw_wide_init ICON_NOTE="wide apple initial position range" \
+#     ./collect.sh kyungjoon put_apple_on_plate
 #
 # Resumable: the recorder counts what is already on disk and only collects the
 # remainder, so a Ctrl-C out of any task can be picked up by re-running this.
@@ -11,8 +18,8 @@ set -euo pipefail
 
 SPLIT="${1:-}"
 ONLY_TASK="${2:-}"
-if [[ "$SPLIT" != "pretrain" && "$SPLIT" != "finetune" ]]; then
-  echo "usage: $0 {pretrain|finetune} [task_name]" >&2
+if [[ "$SPLIT" != "pretrain" && "$SPLIT" != "finetune" && "$SPLIT" != "kyungjoon" ]]; then
+  echo "usage: $0 {pretrain|finetune|kyungjoon} [task_name]" >&2
   exit 1
 fi
 
@@ -57,7 +64,8 @@ fi
 echo "split      : $SPLIT"
 echo "raw root   : $ICON_RAW_ROOT"
 echo "cameras    : $CAMERAS"
-echo "tasks      : $(echo "$TASKS" | tr '\n' ' ')"
+echo "note       : ${ICON_NOTE:-(none -- set ICON_NOTE to label this batch in each meta.json)}"
+echo "tasks    : $(echo "$TASKS" | tr '\n' ' ')"
 echo
 
 for task in $TASKS; do

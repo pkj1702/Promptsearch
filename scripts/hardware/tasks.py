@@ -14,6 +14,9 @@ import dataclasses
 
 PRETRAIN = "pretrain"
 FINETUNE = "finetune"
+# Standalone single-task SFT data, kept apart from the pretrain/finetune TACO splits.
+KYUNGJOON = "kyungjoon"
+SPLITS = (PRETRAIN, FINETUNE, KYUNGJOON)
 
 # Wrist "home" orientation as an axis-angle (rotvec), in the robot base frame. The
 # state's orientation is encoded RELATIVE to this (rotvec of R_home^-1 @ R_current),
@@ -63,6 +66,15 @@ TASKS: tuple[Task, ...] = (
     Task("put_cake_on_cake_tray", "put the cake on the cake tray", FINETUNE, 50),
     Task("stack_the_blocks", "put the blue blocks on the green block and the red block on top of the blue block", FINETUNE, 50),
     Task("remove_lid_and_place_bird", "remove the lid from the bin and place the red bird inside", FINETUNE, 50),
+    # --- kyungjoon: standalone SFT demos, not part of the TACO pretrain/finetune sets ---
+    Task("put_bird_in_basket", "put red bird in black basket", KYUNGJOON, 50),
+    Task("put_bird_in_bowl", "put red bird in gray bowl", KYUNGJOON, 50),
+    Task("put_apple_on_plate", "put apple on plate", KYUNGJOON, 50),
+    Task("put_plum_on_plate", "put plum on plate", KYUNGJOON, 50),
+    Task("put_pineapple_on_plate", "put pineapple on plate", KYUNGJOON, 50),
+    Task("put_green_bell_pepper_on_plate", "put green bell pepper on plate", KYUNGJOON, 50),
+    Task("put_left_cup_to_basket", "put left cup to basket", KYUNGJOON, 50),
+    Task("put_left_cup_to_box", "put left cup to box", KYUNGJOON, 50),
 )
 
 
@@ -91,8 +103,8 @@ def _validate() -> None:
     if len(set(instructions)) != len(instructions):
         raise ValueError("duplicate instruction in TASKS -- instructions are the split key and must be unique")
     for t in TASKS:
-        if t.split not in (PRETRAIN, FINETUNE):
-            raise ValueError(f"task {t.name}: split must be {PRETRAIN!r} or {FINETUNE!r}, got {t.split!r}")
+        if t.split not in SPLITS:
+            raise ValueError(f"task {t.name}: split must be one of {SPLITS}, got {t.split!r}")
 
 
 _validate()
@@ -102,7 +114,7 @@ if __name__ == "__main__":
     import argparse
 
     p = argparse.ArgumentParser(description="Inspect the hardware task registry.")
-    p.add_argument("--split", choices=[PRETRAIN, FINETUNE], help="restrict to one split")
+    p.add_argument("--split", choices=list(SPLITS), help="restrict to one split")
     p.add_argument("--names-only", action="store_true", help="print bare task names (for shell loops)")
     p.add_argument("--instructions-only", action="store_true", help="print instructions (for task_names_keep)")
     a = p.parse_args()

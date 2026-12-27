@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 
 import einops
@@ -221,7 +222,24 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        neg_tokenized_prompt: at.Int[at.Array, "b l"] | None = None,
+        neg_tokenized_prompt_mask: at.Bool[at.Array, "b l"] | None = None,
+        guidance_scale: float = 1.0,
+        guidance_clip: float | None = None,
     ) -> _model.Actions:
+        """Sample an action chunk by integrating the flow from noise.
+
+        Contrastive prompt guidance (CPG, DeLock arXiv:2604.23121) is on when
+        ``neg_tokenized_prompt`` is given: every denoising step is evaluated under both the
+        observation's own prompt (positive) and the negative prompt, with the images shared,
+        and the velocities are combined as
+
+            v = v_neg + w * (v_pos - v_neg)        (w = guidance_scale; w = 1 recovers v_pos)
+
+        With ``guidance_clip = c`` the extrapolation term (w - 1) * (v_pos - v_neg) is
+        norm-capped per sample, over the whole chunk, at c * ||v_pos||. Same rule as
+        VLA_RL's ``rlinf.models.embodiment.modules.cpg.cpg_combine_velocity``.
+        """
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -236,8 +254,28 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
-        def step(carry):
-            x_t, time = carry
+        # CPG: a second prefix cache for the negative prompt. Only the language tokens
+        # differ, so the prefix length -- and every suffix-side shape -- is unchanged.
+        use_cpg = neg_tokenized_prompt is not None
+        if use_cpg:
+            if neg_tokenized_prompt_mask is None:
+                raise ValueError("neg_tokenized_prompt_mask is required with neg_tokenized_prompt")
+            neg_observation = dataclasses.replace(
+                observation,
+                tokenized_prompt=jnp.broadcast_to(neg_tokenized_prompt, observation.tokenized_prompt.shape),
+                tokenized_prompt_mask=jnp.broadcast_to(
+                    neg_tokenized_prompt_mask, observation.tokenized_prompt_mask.shape
+                ),
+            )
+            neg_prefix_tokens, neg_prefix_mask, neg_prefix_ar_mask = self.embed_prefix(neg_observation)
+            neg_positions = jnp.cumsum(neg_prefix_mask, axis=1) - 1
+            _, neg_kv_cache = self.PaliGemma.llm(
+                [neg_prefix_tokens, None],
+                mask=make_attn_mask(neg_prefix_mask, neg_prefix_ar_mask),
+                positions=neg_positions,
+            )
+
+        def velocity(x_t, time, prefix_mask, kv_cache):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
                 observation, x_t, jnp.broadcast_to(time, batch_size)
             )
@@ -266,8 +304,20 @@ class Pi0(_model.BaseModel):
                 adarms_cond=[None, adarms_cond],
             )
             assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            return self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
+        def step(carry):
+            x_t, time = carry
+            v_t = velocity(x_t, time, prefix_mask, kv_cache)
+            if use_cpg:
+                v_neg = velocity(x_t, time, neg_prefix_mask, neg_kv_cache)
+                if guidance_clip is None:
+                    v_t = v_neg + guidance_scale * (v_t - v_neg)
+                else:
+                    g = (guidance_scale - 1.0) * (v_t - v_neg)
+                    g_norm = jnp.sqrt(jnp.sum(jnp.square(g), axis=(-2, -1), keepdims=True))
+                    v_norm = jnp.sqrt(jnp.sum(jnp.square(v_t), axis=(-2, -1), keepdims=True))
+                    v_t = v_t + g * jnp.minimum(guidance_clip * v_norm / (g_norm + 1e-8), 1.0)
             return x_t + dt * v_t, time + dt
 
         def cond(carry):
